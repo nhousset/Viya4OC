@@ -2,7 +2,8 @@
 # ==============================================================================
 # Script : check-operator-diff.sh
 # Objectif : Détecter les différences (lecture seule) entre le dépôt Bitbucket
-#            existant et les nouveaux assets SAS Viya 4 Deployment Operator.
+#            existant et les nouveaux assets SAS Viya 4 Deployment Operator,
+#            puis générer un récapitulatif précis (fichier + ligne + action).
 # Usage    : ./check-operator-diff.sh [--full]
 # ==============================================================================
 
@@ -35,8 +36,8 @@ Si les chemins ne sont pas passés en arguments, le script les demande
 interactivement (avec autocomplétion via la touche Tab).
 
 Options :
-  --full    Affiche l'intégralité des diffs volumineux (>150 lignes, comme la CRD)
-            directement dans le terminal.
+  --full    Affiche l'intégralité des diffs volumineux (comme la CRD)
+            ainsi que toutes leurs lignes détaillées directement à l'écran.
   -h|--help Affiche cette aide.
 
 Note : Ce script est strictement en LECTURE SEULE sur vos dossiers.
@@ -70,14 +71,12 @@ done
 # Nettoyage des guillemets éventuels et expansion du '~' saisi au clavier
 normalize_path() {
     local p="$1"
-    # Supprime les espaces de début/fin et guillemets éventuels
     p="${p#"${p%%[![:space:]]*}"}"
     p="${p%"${p##*[![:space:]]}"}"
     p="${p%\"}"
     p="${p#\"}"
     p="${p%\'}"
     p="${p#\'}"
-    # Expansion de ~ vers $HOME
     p="${p/#\~/$HOME}"
     printf '%s' "$p"
 }
@@ -161,13 +160,171 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Fichiers accumulateurs pour le récapitulatif final
+RECAP_ACTIONS_SCREEN="$TMP_DIR/recap_actions_screen.txt"
+RECAP_ACTIONS_FULL="$TMP_DIR/recap_actions_full.txt"
+RECAP_KEEP="$TMP_DIR/recap_keep.txt"
+: > "$RECAP_ACTIONS_SCREEN"
+: > "$RECAP_ACTIONS_FULL"
+: > "$RECAP_KEEP"
+
+# Programme AWK d'analyse ligne par ligne des diffs POSIX
+cat <<'EOF' > "$TMP_DIR/recap.awk"
+function trim(s) {
+    sub(/^[[:space:]]+/, "", s)
+    sub(/[[:space:]]+$/, "", s)
+    return s
+}
+
+function format_range(r,   n, arr) {
+    n = split(r, arr, ",")
+    if (n > 1) {
+        return "lignes " arr[1] "-" arr[2]
+    }
+    return "ligne " r
+}
+
+function after_line(r,   n, arr) {
+    n = split(r, arr, ",")
+    return arr[n]
+}
+
+function flush_hunk(   i, all_old, all_new, is_keep, loc, o_trim, n_trim) {
+    if (op == "") return
+
+    all_old = ""
+    for (i = 1; i <= old_count; i++) {
+        all_old = all_old (i > 1 ? "\n" : "") old_lines[i]
+    }
+    all_new = ""
+    for (i = 1; i <= new_count; i++) {
+        all_new = all_new (i > 1 ? "\n" : "") new_lines[i]
+    }
+
+    # Détection des customisations propres au repo Bitbucket :
+    # - Expressions Helm ({{ .Values... }}, {{ .Release... }}, {{ .Chart... }})
+    # - Placeholders SAS non valorisés dans l'asset brut (ex: {{ NAME-OF-NAMESPACE }})
+    # - Références locales site-config (mirror.yaml, transformers activés dans kustomization.yaml)
+    is_keep = 0
+    if (all_old ~ /[{][{][^}]*\.(Values|Release|Chart)\./) {
+        is_keep = 1
+    } else if (all_new ~ /[{][{][[:space:]]*[A-Z][A-Z0-9_-]*[[:space:]]*[}][}]/) {
+        is_keep = 1
+    } else if (is_custom_zone == "1" && file == "kustomization.yaml" && all_old ~ /site-config\// && (op == "d" || all_new ~ /^[[:space:]]*#/)) {
+        is_keep = 1
+    } else if (is_custom_zone == "1" && all_old ~ /mirror\.yaml/) {
+        is_keep = 1
+    }
+
+    if (is_keep == 1) {
+        keep_hunks++
+        loc = (op == "a") ? ("après la ligne " after_line(old_range)) : format_range(old_range)
+        if (old_count == 1 && new_count == 1) {
+            print "  [CONSERVER] Fichier " file ", " loc " : garder « " trim(old_lines[1]) " » (ne pas remplacer par « " trim(new_lines[1]) " »)" >> keep_out
+        } else if (op == "d" && old_count == 1) {
+            print "  [CONSERVER] Fichier " file ", " loc " : garder « " trim(old_lines[1]) " »" >> keep_out
+        } else {
+            print "  [CONSERVER] Fichier " file ", " loc " : garder votre bloc customisé actuel :" >> keep_out
+            for (i = 1; i <= old_count; i++) {
+                print "        " old_lines[i] >> keep_out
+            }
+        }
+    } else {
+        action_hunks++
+        if (op == "c") {
+            loc = format_range(old_range)
+            if (old_count == 1 && new_count == 1) {
+                o_trim = trim(old_lines[1])
+                n_trim = trim(new_lines[1])
+                if (o_trim == n_trim) {
+                    o_trim = old_lines[1]
+                    n_trim = new_lines[1]
+                }
+                print "  * Fichier " file ", " loc " : remplacer « " o_trim " » par « " n_trim " »" >> action_out
+            } else {
+                print "  * Fichier " file ", " loc " : remplacer :" >> action_out
+                print "      [Actuel dans Bitbucket]" >> action_out
+                for (i = 1; i <= old_count; i++) {
+                    print "        " old_lines[i] >> action_out
+                }
+                print "      [Par (nouvel asset SAS)]" >> action_out
+                for (i = 1; i <= new_count; i++) {
+                    print "        " new_lines[i] >> action_out
+                }
+            }
+        } else if (op == "a") {
+            loc = "après la ligne " after_line(old_range)
+            if (new_count == 1) {
+                print "  * Fichier " file ", " loc " : ajouter « " trim(new_lines[1]) " »" >> action_out
+            } else {
+                print "  * Fichier " file ", " loc " : ajouter les lignes suivantes :" >> action_out
+                for (i = 1; i <= new_count; i++) {
+                    print "        " new_lines[i] >> action_out
+                }
+            }
+        } else if (op == "d") {
+            loc = format_range(old_range)
+            if (old_count == 1) {
+                print "  * Fichier " file ", " loc " : supprimer « " trim(old_lines[1]) " »" >> action_out
+            } else {
+                print "  * Fichier " file ", " loc " : supprimer les lignes suivantes :" >> action_out
+                for (i = 1; i <= old_count; i++) {
+                    print "        " old_lines[i] >> action_out
+                }
+            }
+        }
+    }
+
+    op = ""
+    old_count = 0
+    new_count = 0
+}
+
+BEGIN {
+    op = ""
+    old_count = 0
+    new_count = 0
+    action_hunks = 0
+    keep_hunks = 0
+}
+
+/^[0-9]+(,[0-9]+)?[acd][0-9]+(,[0-9]+)?$/ {
+    flush_hunk()
+    if (index($0, "c") > 0) op = "c"
+    else if (index($0, "a") > 0) op = "a"
+    else if (index($0, "d") > 0) op = "d"
+    split($0, parts, op)
+    old_range = parts[1]
+    new_range = parts[2]
+    next
+}
+
+/^< / {
+    old_lines[++old_count] = substr($0, 3)
+    next
+}
+
+/^> / {
+    new_lines[++new_count] = substr($0, 3)
+    next
+}
+
+END {
+    flush_hunk()
+    print action_hunks "|" keep_hunks > stats_out
+    if (action_hunks > 0) close(action_out)
+    if (keep_hunks > 0) close(keep_out)
+    close(stats_out)
+}
+EOF
+
 # Initialisation du fichier de rapport complet (sans codes couleurs ANSI)
 {
     echo "=============================================================================="
     echo "RAPPORT DE DIFFÉRENCES - SAS VIYA 4 DEPLOYMENT OPERATOR"
     echo "Date         : $(date '+%Y-%m-%d %H:%M:%S')"
-    echo "Nouvel asset : $NEW_DEPLOY"
     echo "Repo actuel  : $REPO_DEPLOY"
+    echo "Nouvel asset : $NEW_DEPLOY"
     echo "=============================================================================="
     echo ""
 } > "$REPORT_FILE"
@@ -185,45 +342,77 @@ section() {
     } >> "$REPORT_FILE"
 }
 
-# Fonction d'affichage d'un diff unifié entre 2 fichiers (ancien = repo, nouveau = asset)
-print_file_diff() {
+# Compare un fichier commun, affiche le diff et alimente le récapitulatif ligne par ligne
+analyze_file_diff() {
     local rel_path="$1"
+    local is_custom="$2"
     local repo_file="$REPO_DEPLOY/$rel_path"
     local new_file="$NEW_DEPLOY/$rel_path"
-    local diff_tmp="$TMP_DIR/current.diff"
+    local udiff_tmp="$TMP_DIR/current.udiff"
+    local ndiff_tmp="$TMP_DIR/current.ndiff"
+    local file_actions="$TMP_DIR/file_actions.txt"
+    local file_keep="$TMP_DIR/file_keep.txt"
+    local file_stats="$TMP_DIR/file_stats.txt"
 
-    if diff -u "$repo_file" "$new_file" > "$diff_tmp" 2>&1; then
+    if diff -u "$repo_file" "$new_file" > "$udiff_tmp" 2>&1; then
         echo -e "  ${C_GREEN}[IDENTIQUE]${C_RESET} $rel_path"
         echo "[IDENTIQUE] $rel_path" >> "$REPORT_FILE"
         return 0
-    else
-        local lines added removed
-        lines=$(wc -l < "$diff_tmp" | tr -d ' ')
-        added=$(grep -vE '^\+\+\+' "$diff_tmp" | grep -cE '^\+' || true)
-        removed=$(grep -vE '^---' "$diff_tmp" | grep -cE '^-' || true)
-
-        echo -e "  ${C_YELLOW}[MODIFIÉ]${C_RESET}   ${C_BOLD}$rel_path${C_RESET} (+${added} / -${removed} lignes)"
-        {
-            echo ""
-            echo "--- [MODIFIÉ] $rel_path (+${added} / -${removed} lignes) ---"
-            cat "$diff_tmp"
-            echo ""
-        } >> "$REPORT_FILE"
-
-        if [ "$SHOW_FULL" = true ] || [ "$lines" -le 150 ]; then
-            sed 's/^/      /' "$diff_tmp"
-            echo ""
-        else
-            echo -e "      ${C_CYAN}(Diff volumineux de ${lines} lignes masqué à l'écran -> complet dans $REPORT_FILE, ou relancez avec --full)${C_RESET}"
-        fi
-        return 1
     fi
+
+    local lines added removed
+    lines=$(wc -l < "$udiff_tmp" | tr -d ' ')
+    added=$(grep -vE '^\+\+\+' "$udiff_tmp" | grep -cE '^\+' || true)
+    removed=$(grep -vE '^---' "$udiff_tmp" | grep -cE '^-' || true)
+
+    echo -e "  ${C_YELLOW}[MODIFIÉ]${C_RESET}   ${C_BOLD}$rel_path${C_RESET} (+${added} / -${removed} lignes)"
+    {
+        echo ""
+        echo "--- [MODIFIÉ] $rel_path (+${added} / -${removed} lignes) ---"
+        cat "$udiff_tmp"
+        echo ""
+    } >> "$REPORT_FILE"
+
+    if [ "$SHOW_FULL" = true ] || [ "$lines" -le 150 ]; then
+        sed 's/^/      /' "$udiff_tmp"
+        echo ""
+    else
+        echo -e "      ${C_CYAN}(Diff volumineux de ${lines} lignes masqué ici -> détail dans $REPORT_FILE ou via --full)${C_RESET}"
+    fi
+
+    # Génération des instructions ligne par ligne à partir du diff standard
+    diff "$repo_file" "$new_file" > "$ndiff_tmp" || true
+    : > "$file_actions"
+    : > "$file_keep"
+    awk -v file="$rel_path" \
+        -v is_custom_zone="$is_custom" \
+        -v action_out="$file_actions" \
+        -v keep_out="$file_keep" \
+        -v stats_out="$file_stats" \
+        -f "$TMP_DIR/recap.awk" "$ndiff_tmp"
+
+    local action_hunks keep_hunks
+    IFS='|' read -r action_hunks keep_hunks < "$file_stats"
+
+    if [ -s "$file_actions" ]; then
+        cat "$file_actions" >> "$RECAP_ACTIONS_FULL"
+        if [ "$SHOW_FULL" = true ] || [ "$action_hunks" -le 30 ] || [ "$keep_hunks" -gt 0 ]; then
+            cat "$file_actions" >> "$RECAP_ACTIONS_SCREEN"
+        else
+            echo "  * Fichier $rel_path : remplacer intégralement le fichier par $NEW_DEPLOY/$rel_path (${action_hunks} blocs modifiés — détail ligne par ligne dans $REPORT_FILE)" >> "$RECAP_ACTIONS_SCREEN"
+        fi
+    fi
+
+    if [ -s "$file_keep" ]; then
+        cat "$file_keep" >> "$RECAP_KEEP"
+    fi
+
+    return 1
 }
 
-echo -e "${C_BOLD}Analyse comparative SAS Viya 4 Operator (Lecture seule)${C_RESET}"
-echo -e "  Source (Nouvel asset) : ${C_CYAN}$NEW_DEPLOY${C_RESET}"
-echo -e "  Cible  (Repo actuel)  : ${C_CYAN}$REPO_DEPLOY${C_RESET}"
-echo -e "  Rapport complet       : ${C_CYAN}$REPORT_FILE${C_RESET}"
+echo -e "  Cible  (Repo Bitbucket) : ${C_CYAN}$REPO_DEPLOY${C_RESET}"
+echo -e "  Source (Nouvel asset)   : ${C_CYAN}$NEW_DEPLOY${C_RESET}"
+echo -e "  Rapport complet         : ${C_CYAN}$REPORT_FILE${C_RESET}"
 
 # ------------------------------------------------------------------------------
 # 2. Comparaison de l'arborescence des fichiers
@@ -243,6 +432,8 @@ if [ -s "$TMP_DIR/only_in_new.txt" ]; then
     while IFS= read -r f; do
         echo -e "  ${C_GREEN}+ [NOUVEAU SAS]${C_RESET} $f"
         echo "  + [NOUVEAU SAS] $f" >> "$REPORT_FILE"
+        echo "  * Fichier $f : AJOUTER dans Bitbucket (copier depuis $NEW_DEPLOY/$f)" >> "$RECAP_ACTIONS_SCREEN"
+        echo "  * Fichier $f : AJOUTER dans Bitbucket (copier depuis $NEW_DEPLOY/$f)" >> "$RECAP_ACTIONS_FULL"
     done < "$TMP_DIR/only_in_new.txt"
 else
     echo "  (Aucun nouveau fichier)"
@@ -251,12 +442,14 @@ fi
 
 echo ""
 echo -e "${C_BOLD}b) Fichiers présents uniquement dans votre repo :${C_RESET}"
-echo -e "\nFichiers présents uniquement dans le repo :" >> "$REPORT_FILE"
+echo -e "\nb) Fichiers présents uniquement dans le repo :" >> "$REPORT_FILE"
 if [ -s "$TMP_DIR/only_in_repo.txt" ]; then
     while IFS= read -r f; do
         if [[ "$f" == operator-base/* ]]; then
             echo -e "  ${C_RED}- [OBSOLÈTE DANS OPERATOR-BASE]${C_RESET} $f (supprimé par SAS dans la nouvelle version)"
             echo "  - [OBSOLÈTE DANS OPERATOR-BASE] $f" >> "$REPORT_FILE"
+            echo "  * Fichier $f : SUPPRIMER du dépôt Bitbucket (supprimé par SAS)" >> "$RECAP_ACTIONS_SCREEN"
+            echo "  * Fichier $f : SUPPRIMER du dépôt Bitbucket (supprimé par SAS)" >> "$RECAP_ACTIONS_FULL"
         else
             echo -e "  ${C_CYAN}* [CUSTOM / OUTIL REPO]${C_RESET}         $f (spécifique à votre dépôt -> à conserver)"
             echo "  * [CUSTOM / OUTIL REPO]         $f" >> "$REPORT_FILE"
@@ -277,7 +470,7 @@ extract_version_info() {
     grep -rnE "newTag:|newName:|image:|sas\.com/version" "$base_dir/operator-base" 2>/dev/null | sed "s|$base_dir/||" || true
 }
 
-echo -e "${C_BOLD}Dans votre repo actuel :${C_RESET}"
+echo -e "${C_BOLD}Dans votre repo Bitbucket actuel :${C_RESET}"
 extract_version_info "$REPO_DEPLOY" | sed 's/^/  /' | tee -a "$REPORT_FILE"
 
 echo ""
@@ -287,92 +480,53 @@ extract_version_info "$NEW_DEPLOY" | sed 's/^/  /' | tee -a "$REPORT_FILE"
 # ------------------------------------------------------------------------------
 # 4. Différences sur operator-base/ (Socle standard SAS)
 # ------------------------------------------------------------------------------
-section "3. SOCLE STANDARD SAS (operator-base/) - À METTRE À JOUR"
+section "3. SOCLE STANDARD SAS (operator-base/)"
 
 grep '^operator-base/' "$TMP_DIR/common_files.txt" > "$TMP_DIR/common_base.txt" || true
-BASE_MOD_COUNT=0
 while IFS= read -r f; do
-    if ! print_file_diff "$f"; then
-        BASE_MOD_COUNT=$((BASE_MOD_COUNT + 1))
-    fi
+    analyze_file_diff "$f" "0" || true
 done < "$TMP_DIR/common_base.txt"
 
 # ------------------------------------------------------------------------------
 # 5. Différences sur kustomization.yaml & site-config/ (Zone customisée)
 # ------------------------------------------------------------------------------
-section "4. FICHIERS POTENTIELLEMENT CUSTOMISÉS (kustomization.yaml & site-config/)"
-echo -e "${C_YELLOW}Attention : Ces fichiers contiennent vos adaptations locales (namespace, mirror.yaml, etc.).${C_RESET}"
-echo -e "${C_YELLOW}Ne les écrasez pas brutalement : vérifiez si SAS a modifié la structure de leurs exemples.${C_RESET}"
-echo ""
+section "4. FICHIERS CUSTOMISÉS (kustomization.yaml & site-config/)"
 
 grep -v '^operator-base/' "$TMP_DIR/common_files.txt" > "$TMP_DIR/common_custom.txt" || true
-CUSTOM_MOD_COUNT=0
 while IFS= read -r f; do
-    if ! print_file_diff "$f"; then
-        CUSTOM_MOD_COUNT=$((CUSTOM_MOD_COUNT + 1))
-    fi
+    analyze_file_diff "$f" "1" || true
 done < "$TMP_DIR/common_custom.txt"
 
 # ------------------------------------------------------------------------------
-# 6. Vérification de cohérence du repo actuel + Simulation Kustomize à blanc
+# 6. Récapitulatif actionnable des modifications à apporter dans Bitbucket
 # ------------------------------------------------------------------------------
-section "5. VÉRIFICATION DU CHART HELM & SIMULATION KUSTOMIZE (DRY-RUN)"
+section "5. RÉCAPITULATIF DES MODIFICATIONS À APPORTER DANS BITBUCKET"
 
-CHART_OPERATOR_YAML="$REPO_DEPLOY/../chart/templates/sas/operator.yaml"
-if [ -f "$REPO_DEPLOY/operator.yaml" ] && [ -f "$CHART_OPERATOR_YAML" ]; then
-    if diff -q "$REPO_DEPLOY/operator.yaml" "$CHART_OPERATOR_YAML" >/dev/null 2>&1; then
-        echo -e "  ${C_GREEN}[OK]${C_RESET} operator-deploy/operator.yaml et ../chart/templates/sas/operator.yaml sont actuellement identiques."
-        echo "[OK] operator.yaml et ../chart/templates/sas/operator.yaml sont identiques." >> "$REPORT_FILE"
-    else
-        echo -e "  ${C_YELLOW}[ATTENTION]${C_RESET} Écart existant entre operator-deploy/operator.yaml et ../chart/templates/sas/operator.yaml !"
-        echo "[ATTENTION] Écart existant entre operator.yaml et ../chart/templates/sas/operator.yaml !" >> "$REPORT_FILE"
-    fi
-fi
+echo -e "${C_BOLD}${C_YELLOW}A) Modifications à appliquer dans votre dépôt Bitbucket :${C_RESET}"
+echo "A) Modifications à appliquer dans votre dépôt Bitbucket :" >> "$REPORT_FILE"
 
-if command -v kustomize >/dev/null 2>&1; then
-    echo ""
-    echo -e "${C_BOLD}Simulation de 'kustomize build' en répertoire temporaire (sans modifier le repo)...${C_RESET}"
-    SIM_DIR="$TMP_DIR/sim_operator_deploy"
-    cp -r "$REPO_DEPLOY" "$SIM_DIR"
-    rm -rf "$SIM_DIR/operator-base"
-    cp -r "$NEW_DEPLOY/operator-base" "$SIM_DIR/operator-base"
-
-    if kustomize build "$SIM_DIR" -o "$TMP_DIR/operator.yaml.simulated" 2>"$TMP_DIR/kustomize_err.txt"; then
-        echo -e "  ${C_GREEN}[SUCCÈS]${C_RESET} 'kustomize build' compile sans erreur avec le nouveau operator-base + votre site-config actuel !"
-        echo "[SUCCÈS] Simulation kustomize build réussie." >> "$REPORT_FILE"
-
-        if [ -f "$REPO_DEPLOY/operator.yaml" ]; then
-            if diff -u "$REPO_DEPLOY/operator.yaml" "$TMP_DIR/operator.yaml.simulated" > "$TMP_DIR/sim_operator.diff" 2>&1; then
-                echo -e "  ${C_GREEN}[IDENTIQUE]${C_RESET} Le manifeste operator.yaml généré est strictement identique à l'actuel."
-            else
-                sim_added=$(grep -vE '^\+\+\+' "$TMP_DIR/sim_operator.diff" | grep -cE '^\+' || true)
-                sim_removed=$(grep -vE '^---' "$TMP_DIR/sim_operator.diff" | grep -cE '^-' || true)
-                echo -e "  ${C_YELLOW}[DIFFÉRENCES MANIFESTE FINAL]${C_RESET} operator.yaml généré : +${sim_added} / -${sim_removed} lignes par rapport à l'actuel."
-                {
-                    echo ""
-                    echo "--- DIFF SIMULATION KUSTOMIZE BUILD (operator.yaml actuel vs simulé) ---"
-                    cat "$TMP_DIR/sim_operator.diff"
-                } >> "$REPORT_FILE"
-                echo -e "      ${C_CYAN}(Le diff complet du operator.yaml simulé a été ajouté à la fin de $REPORT_FILE)${C_RESET}"
-            fi
-        fi
-    else
-        echo -e "  ${C_RED}[ÉCHEC KUSTOMIZE]${C_RESET} Votre kustomization.yaml / site-config nécessite une adaptation pour la nouvelle version :"
-        sed 's/^/      /' "$TMP_DIR/kustomize_err.txt"
-        {
-            echo "[ÉCHEC KUSTOMIZE] Erreur lors de la simulation :"
-            cat "$TMP_DIR/kustomize_err.txt"
-        } >> "$REPORT_FILE"
-    fi
+if [ -s "$RECAP_ACTIONS_SCREEN" ]; then
+    cat "$RECAP_ACTIONS_SCREEN"
+    cat "$RECAP_ACTIONS_FULL" >> "$REPORT_FILE"
 else
-    echo -e "  ${C_CYAN}[INFO] Commande 'kustomize' non trouvée dans le PATH : simulation de build ignorée.${C_RESET}"
+    echo -e "  ${C_GREEN}Aucune modification à reporter (les fichiers sont déjà à jour).${C_RESET}"
+    echo "  Aucune modification à reporter." >> "$REPORT_FILE"
 fi
 
-# ------------------------------------------------------------------------------
-# 7. Résumé final
-# ------------------------------------------------------------------------------
-section "RÉSUMÉ"
-echo -e "  - Fichiers 'operator-base/' modifiés   : ${C_BOLD}${BASE_MOD_COUNT}${C_RESET}"
-echo -e "  - Fichiers 'kustomization/site-config' : ${C_BOLD}${CUSTOM_MOD_COUNT}${C_RESET} avec écarts (incluant vos customisations)"
-echo -e "  - Rapport détaillé sauvegardé dans     : ${C_BOLD}${REPORT_FILE}${C_RESET}"
+if [ -s "$RECAP_KEEP" ]; then
+    echo ""
+    echo -e "${C_BOLD}${C_CYAN}B) Customisations locales détectées (À CONSERVER telles quelles dans Bitbucket) :${C_RESET}"
+    cat "$RECAP_KEEP"
+    {
+        echo ""
+        echo "B) Customisations locales détectées (À CONSERVER telles quelles dans Bitbucket) :"
+        cat "$RECAP_KEEP"
+    } >> "$REPORT_FILE"
+fi
+
+echo ""
+echo -e "${C_BOLD}Note :${C_RESET} Une fois ces modifications reportées dans 'operator-deploy/', pensez à relancer"
+echo -e "       ${C_CYAN}./run.sh${C_RESET} (sur un poste disposant de kustomize) pour mettre à jour"
+echo -e "       'operator.yaml' et '../chart/templates/sas/operator.yaml'."
+echo -e "${C_BOLD}Rapport complet enregistré dans :${C_RESET} ${C_CYAN}$REPORT_FILE${C_RESET}"
 echo ""

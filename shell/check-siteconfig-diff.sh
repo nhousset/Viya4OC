@@ -7,7 +7,10 @@
 #   2) Lire kustomization.yaml (et sous-kustomizations) pour identifier les YAML
 #      réellement utilisés dans site-config/ (et vérifier les chemins sas-bases/).
 #   3) Comparer ces YAML actifs avec les nouveaux YAML (site-config ou sas-bases)
-#      de la nouvelle release SAS et produire un récapitulatif ligne par ligne.
+#      de la nouvelle release SAS.
+#   4) Afficher à la fin DEUX TABLEAUX :
+#        - Tableau 1 : Récapitulatif des modifications STRUCTURANTES à apporter
+#        - Tableau 2 : Rappel des valeurs de paramètres / variables (non structurant)
 #
 # Usage : ./check-siteconfig-diff.sh [--full]
 # ==============================================================================
@@ -47,8 +50,8 @@ Arguments optionnels :
                                     (contenant sas-bases/ et/ou site-config/)
 
 Options :
-  --full    Affiche l'intégralité des diffs et toutes les lignes [CONSERVER]
-            directement à l'écran.
+  --full    Affiche également les diffs unifiés complets dans la section 3
+            (en plus des deux tableaux récapitulatifs finaux).
   -h|--help Affiche cette aide.
 
 Note : Ce script est strictement en LECTURE SEULE.
@@ -132,16 +135,12 @@ while true; do
     fi
 
     DEPLOY_DIR=""
-    # Cas 1 : l'utilisateur pointe directement sur site-config/
     if [ "$(basename "$RAW_GIT_DIR")" = "site-config" ] && [ -n "$(find_kust_file "$(dirname "$RAW_GIT_DIR")")" ]; then
         DEPLOY_DIR="$(cd "$(dirname "$RAW_GIT_DIR")" && pwd)"
-    # Cas 2 : l'utilisateur pointe sur deploy/ (contenant kustomization.yaml + site-config/)
     elif [ -d "$RAW_GIT_DIR/site-config" ] && [ -n "$(find_kust_file "$RAW_GIT_DIR")" ]; then
         DEPLOY_DIR="$(cd "$RAW_GIT_DIR" && pwd)"
-    # Cas 3 : l'utilisateur pointe sur sas-deployment-generator/ (contenant deploy/)
     elif [ -d "$RAW_GIT_DIR/deploy/site-config" ] && [ -n "$(find_kust_file "$RAW_GIT_DIR/deploy")" ]; then
         DEPLOY_DIR="$(cd "$RAW_GIT_DIR/deploy" && pwd)"
-    # Cas 4 : l'utilisateur pointe sur viya/ (contenant sas-deployment-generator/deploy/)
     elif [ -d "$RAW_GIT_DIR/sas-deployment-generator/deploy/site-config" ] && [ -n "$(find_kust_file "$RAW_GIT_DIR/sas-deployment-generator/deploy")" ]; then
         DEPLOY_DIR="$(cd "$RAW_GIT_DIR/sas-deployment-generator/deploy" && pwd)"
     fi
@@ -211,15 +210,11 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# Fichiers accumulateurs pour le récapitulatif final
-RECAP_KUST_BREAKING="$TMP_DIR/recap_kust_breaking.txt"
-RECAP_ACTIONS_SCREEN="$TMP_DIR/recap_actions_screen.txt"
-RECAP_ACTIONS_FULL="$TMP_DIR/recap_actions_full.txt"
-RECAP_KEEP="$TMP_DIR/recap_keep.txt"
-: > "$RECAP_KUST_BREAKING"
-: > "$RECAP_ACTIONS_SCREEN"
-: > "$RECAP_ACTIONS_FULL"
-: > "$RECAP_KEEP"
+# Fichiers TSV alimentant les deux tableaux finaux
+TABLE1_STRUCTURAL_TSV="$TMP_DIR/table1_structural.tsv"
+TABLE2_PARAMS_TSV="$TMP_DIR/table2_params.tsv"
+: > "$TABLE1_STRUCTURAL_TSV"
+: > "$TABLE2_PARAMS_TSV"
 
 # ------------------------------------------------------------------------------
 # Préparation des scripts AWK embarqués
@@ -354,7 +349,8 @@ END {
 }
 EOF
 
-# AWK 3 : Analyse fine des diffs POSIX entre fichier Git site-config et template SAS
+# AWK 3 : Classification fine entre modifications STRUCTURANTES (Tableau 1)
+#         et différences de PARAMÈTRES / VARIABLES non structurantes (Tableau 2)
 cat <<'EOF' > "$TMP_DIR/recap_siteconfig.awk"
 function trim(s) {
     sub(/^[[:space:]]+/, "", s)
@@ -362,12 +358,17 @@ function trim(s) {
     return s
 }
 
-function format_range(r,   n, arr) {
+function clean_cell(s) {
+    gsub(/\t/, "  ", s)
+    return trim(s)
+}
+
+function short_range(r,   n, arr) {
     n = split(r, arr, ",")
     if (n > 1) {
-        return "lignes " arr[1] "-" arr[2]
+        return "L." arr[1] "-" arr[2]
     }
-    return "ligne " r
+    return "L." r
 }
 
 function after_line(r,   n, arr) {
@@ -376,20 +377,68 @@ function after_line(r,   n, arr) {
 }
 
 function yaml_key(s,   k) {
-    if (s ~ /^[[:space:]]*(-[[:space:]]*)?[A-Za-z0-9_.-]+:[[:space:]]*/) {
+    if (s ~ /^[[:space:]]*(-[[:space:]]*)?[A-Za-z0-9_./-]+:[[:space:]]*/) {
         k = s
         sub(/:.*/, "", k)
-        return trim(k)
+        k = trim(k)
+        sub(/^-[[:space:]]+/, "- ", k)
+        return k
     }
     return ""
+}
+
+function bare_key(k,   b) {
+    b = k
+    sub(/^-[[:space:]]*/, "", b)
+    return b
+}
+
+function yaml_val(s,   v) {
+    v = s
+    if (v ~ /^[[:space:]]*(-[[:space:]]*)?[A-Za-z0-9_./-]+:[[:space:]]*/) {
+        sub(/^[[:space:]]*(-[[:space:]]*)?[A-Za-z0-9_./-]+:[[:space:]]*/, "", v)
+    }
+    return clean_cell(v)
 }
 
 function is_comment_or_blank(s) {
     return (s ~ /^[[:space:]]*(#.*)?$/)
 }
 
-function is_custom_pair(o_line, n_line,   ok, nk, o_norm) {
-    if (is_comment_or_blank(o_line) && is_comment_or_blank(n_line)) return 1
+function is_helm_control_only(s) {
+    return (s ~ /^[[:space:]]*[{][{]-?[[:space:]]*(if|else|end|with|range|define|template|include)([[:space:]].*)?-?[}][}][[:space:]]*$/)
+}
+
+function has_var_or_placeholder(s) {
+    if (s ~ /[{][{].*[}][}]/) return 1
+    if (s ~ /\$\{[A-Za-z_][A-Za-z0-9_.-]*\}/) return 1
+    if (s ~ /\$\([A-Za-z_][A-Za-z0-9_.-]*\)/) return 1
+    if (s ~ /\$[A-Za-z_][A-Za-z0-9_]*/) return 1
+    if (s ~ /<[A-Z][A-Z0-9_-]*>/) return 1
+    return 0
+}
+
+function is_structural_schema_key(bk, oval, nval) {
+    if (bk ~ /^(apiVersion|kind|group|version|op|fieldPath|target|behavior|effect|operator|protocol|type|mountPath|subPath|containerPort|serviceAccountName|automountServiceAccountToken|allowPrivilegeEscalation|privileged|readOnlyRootFilesystem|seccompProfile|image|newName|newTag)$/) {
+        return 1
+    }
+    if (bk == "path" && (oval ~ /^\// || nval ~ /^\//)) {
+        return 1
+    }
+    if (bk ~ /^(annotationSelector|labelSelector)$/) {
+        return 1
+    }
+    return 0
+}
+
+function is_known_param_key(bk) {
+    return (bk ~ /^(value|storage|storageClassName|cpu|memory|ephemeral-storage|workers|replicas|backupNodes|server|namespace|host|hosts|domain|port|runAsUser|runAsGroup|fsGroup|timeout|retention|schedule|capacity|size|minAvailable|maxUnavailable|name|casServerName|instance)$/)
+}
+
+# Retourne : 2 = commentaire pur (ignorer), 1 = parametre/variable (Tableau 2), 0 = structurel (Tableau 1)
+function classify_single_pair(o_line, n_line,   ok, nk, bk, oval, nval, o_norm, prefix) {
+    if (is_comment_or_blank(o_line) && is_comment_or_blank(n_line)) return 2
+    if (is_comment_or_blank(o_line) || is_comment_or_blank(n_line)) return 0
 
     o_norm = o_line
     gsub(/experimentation/, "default", o_norm)
@@ -397,96 +446,153 @@ function is_custom_pair(o_line, n_line,   ok, nk, o_norm) {
 
     ok = yaml_key(o_line)
     nk = yaml_key(n_line)
-    if (ok != "" && nk != "" && ok != nk) return 0
+    if (ok != nk) return 0
 
-    if (o_line ~ /[{][{][^}]*\.(Values|Release|Chart)\./) return 1
-    if (n_line ~ /[{][{][[:space:]]*[A-Z][A-Z0-9_-]*[[:space:]]*[}][}]/) return 1
+    bk = bare_key(ok)
+    oval = yaml_val(o_line)
+    nval = yaml_val(n_line)
+
+    # Pointeur JSON6902 "path: /..." : structurel sauf si seul un placeholder {{ ... }} en fin de chemin est valorise
+    if (bk == "path" && (oval ~ /^\// || nval ~ /^\//)) {
+        if (index(nval, "{{") > 0) {
+            prefix = substr(nval, 1, index(nval, "{{") - 1)
+            if (index(oval, prefix) == 1) return 1
+        }
+        if (index(oval, "{{") > 0) {
+            prefix = substr(oval, 1, index(oval, "{{") - 1)
+            if (index(nval, prefix) == 1) return 1
+        }
+        return 0
+    }
+
+    if (has_var_or_placeholder(o_line) || has_var_or_placeholder(n_line)) {
+        return 1
+    }
+
+    if (bk != "" && is_structural_schema_key(bk, oval, nval)) {
+        return 0
+    }
+
+    if (bk != "" && is_known_param_key(bk) && oval != "" && nval != "") {
+        return 1
+    }
 
     return 0
 }
 
-function flush_hunk(   i, all_comments, is_keep, loc, o_trim, n_trim) {
+function join_lines(arr, cnt,   i, res, c) {
+    res = ""
+    for (i = 1; i <= cnt; i++) {
+        c = clean_cell(arr[i])
+        res = res (i > 1 ? "<BR>" : "") c
+    }
+    return res
+}
+
+function flush_hunk(   i, r_arr, start_old, eff_old_cnt, eff_new_cnt, eff_old, eff_old_ln, eff_new, eff_op, ln, cls, pkey, oval, nval, loc, all_old_str, all_helm_ctrl, nk1, same_kind_list) {
     if (op == "") return
 
-    # Ignore les blocs qui ne portent que sur des commentaires (# Copyright, doc SAS...)
-    all_comments = 1
+    split(old_range, r_arr, ",")
+    start_old = r_arr[1] + 0
+
+    # 1. Filtrage des lignes purement commentaires/vides a l'interieur du bloc
+    #    (evite qu'un commentaire SAS adjacent a une variable ne fausse la comparaison)
+    eff_old_cnt = 0
     for (i = 1; i <= old_count; i++) {
-        if (!is_comment_or_blank(old_lines[i])) { all_comments = 0; break }
-    }
-    if (all_comments == 1) {
-        for (i = 1; i <= new_count; i++) {
-            if (!is_comment_or_blank(new_lines[i])) { all_comments = 0; break }
+        if (!is_comment_or_blank(old_lines[i])) {
+            eff_old[++eff_old_cnt] = old_lines[i]
+            eff_old_ln[eff_old_cnt] = start_old + i - 1
         }
     }
-    if (all_comments == 1) {
+    eff_new_cnt = 0
+    for (i = 1; i <= new_count; i++) {
+        if (!is_comment_or_blank(new_lines[i])) {
+            eff_new[++eff_new_cnt] = new_lines[i]
+        }
+    }
+
+    if (eff_old_cnt == 0 && eff_new_cnt == 0) {
         comment_hunks++
         op = ""; old_count = 0; new_count = 0
         return
     }
 
-    # Vérifie si le bloc correspond uniquement à des valorisations locales (Helm / placeholders SAS)
-    is_keep = 0
-    if (op == "c" && old_count == new_count) {
-        is_keep = 1
-        for (i = 1; i <= old_count; i++) {
-            if (!is_custom_pair(old_lines[i], new_lines[i])) {
-                is_keep = 0
+    eff_op = op
+    if (eff_old_cnt == 0 && eff_new_cnt > 0) eff_op = "a"
+    else if (eff_old_cnt > 0 && eff_new_cnt == 0) eff_op = "d"
+    else eff_op = "c"
+
+    # 2. Remplacement 1-pour-1 sur les lignes YAML utiles : analyse ligne par ligne
+    if (eff_op == "c" && eff_old_cnt == eff_new_cnt) {
+        for (i = 1; i <= eff_old_cnt; i++) {
+            ln = "L." eff_old_ln[i]
+            cls = classify_single_pair(eff_old[i], eff_new[i])
+            if (cls == 2) {
+                comment_hunks++
+            } else if (cls == 1) {
+                keep_hunks++
+                pkey = bare_key(yaml_key(eff_old[i]))
+                if (pkey == "") {
+                    pkey = (eff_old[i] ~ /^[[:space:]]*-[[:space:]]+/) ? "(element liste)" : "(valeur)"
+                }
+                oval = (yaml_key(eff_old[i]) != "") ? yaml_val(eff_old[i]) : clean_cell(eff_old[i])
+                nval = (yaml_key(eff_new[i]) != "") ? yaml_val(eff_new[i]) : clean_cell(eff_new[i])
+                if (oval == "") oval = clean_cell(eff_old[i])
+                if (nval == "") nval = clean_cell(eff_new[i])
+                print file "\t" ln "\t" pkey "\t" oval "\t" nval >> keep_out
+            } else {
+                action_hunks++
+                print file "\t" ln "\tREMPLACER\t" clean_cell(eff_old[i]) "\t" clean_cell(eff_new[i]) >> action_out
+            }
+        }
+        op = ""; old_count = 0; new_count = 0
+        return
+    }
+
+    # 3. Remplacement multiligne asymetrique
+    if (eff_op == "c") {
+        loc = (eff_old_cnt == 1) ? ("L." eff_old_ln[1]) : ("L." eff_old_ln[1] "-" eff_old_ln[eff_old_cnt])
+        all_old_str = join_lines(eff_old, eff_old_cnt)
+        nk1 = yaml_key(eff_new[1])
+        same_kind_list = 1
+        for (i = 1; i <= eff_old_cnt; i++) {
+            if (yaml_key(eff_old[i]) != nk1 && !is_helm_control_only(eff_old[i])) {
+                same_kind_list = 0
                 break
             }
         }
-    }
-
-    if (is_keep == 1) {
-        keep_hunks++
-        loc = format_range(old_range)
-        if (old_count == 1) {
-            print "  [CONSERVER] Fichier " file ", " loc " : garder « " trim(old_lines[1]) " » (template SAS : « " trim(new_lines[1]) " »)" >> keep_out
+        if (eff_new_cnt == 1 && has_var_or_placeholder(eff_new[1]) && (all_old_str ~ /[{][{]/ || same_kind_list == 1)) {
+            keep_hunks++
+            pkey = bare_key(nk1)
+            if (pkey == "") {
+                pkey = (eff_new[1] ~ /^[[:space:]]*-[[:space:]]+/) ? "(liste valeurs)" : "(bloc Helm/valeur)"
+            }
+            nval = (nk1 != "") ? yaml_val(eff_new[1]) : clean_cell(eff_new[1])
+            print file "\t" loc "\t" pkey "\t" all_old_str "\t" nval >> keep_out
         } else {
-            print "  [CONSERVER] Fichier " file ", " loc " : garder vos valeurs customisées (" old_count " lignes)" >> keep_out
+            action_hunks++
+            print file "\t" loc "\tREMPLACER\t" all_old_str "\t" join_lines(eff_new, eff_new_cnt) >> action_out
         }
-    } else {
+    }
+    # 4. Lignes YAML ajoutees dans le nouveau template SAS (ou commentees cote Git)
+    else if (eff_op == "a") {
         action_hunks++
-        if (op == "c") {
-            loc = format_range(old_range)
-            if (old_count == 1 && new_count == 1) {
-                o_trim = trim(old_lines[1])
-                n_trim = trim(new_lines[1])
-                if (o_trim == n_trim) {
-                    o_trim = old_lines[1]
-                    n_trim = new_lines[1]
-                }
-                print "  * Fichier " file ", " loc " : remplacer « " o_trim " » par « " n_trim " »" >> action_out
-            } else {
-                print "  * Fichier " file ", " loc " : remplacer :" >> action_out
-                print "      [Actuel dans Git]" >> action_out
-                for (i = 1; i <= old_count; i++) {
-                    print "        " old_lines[i] >> action_out
-                }
-                print "      [Nouvel asset SAS (" ref_file ")]" >> action_out
-                for (i = 1; i <= new_count; i++) {
-                    print "        " new_lines[i] >> action_out
-                }
-            }
-        } else if (op == "a") {
-            loc = "après la ligne " after_line(old_range)
-            if (new_count == 1) {
-                print "  * Fichier " file ", " loc " : ajouter « " trim(new_lines[1]) " »" >> action_out
-            } else {
-                print "  * Fichier " file ", " loc " : ajouter les lignes suivantes :" >> action_out
-                for (i = 1; i <= new_count; i++) {
-                    print "        " new_lines[i] >> action_out
-                }
-            }
-        } else if (op == "d") {
-            loc = format_range(old_range)
-            if (old_count == 1) {
-                print "  * Fichier " file ", " loc " : supprimer (ou vérifier si custom) « " trim(old_lines[1]) " »" >> action_out
-            } else {
-                print "  * Fichier " file ", " loc " : supprimer (ou vérifier si custom) les lignes :" >> action_out
-                for (i = 1; i <= old_count; i++) {
-                    print "        " old_lines[i] >> action_out
-                }
-            }
+        loc = (op == "a") ? ("Apres L." after_line(old_range)) : short_range(old_range)
+        print file "\t" loc "\tAJOUTER\t(absent/commente Git)\t" join_lines(eff_new, eff_new_cnt) >> action_out
+    }
+    # 5. Lignes YAML presentes dans Git mais absentes du template SAS
+    else if (eff_op == "d") {
+        loc = (eff_old_cnt == 1) ? ("L." eff_old_ln[1]) : ("L." eff_old_ln[1] "-" eff_old_ln[eff_old_cnt])
+        all_helm_ctrl = 1
+        for (i = 1; i <= eff_old_cnt; i++) {
+            if (!is_helm_control_only(eff_old[i])) { all_helm_ctrl = 0; break }
+        }
+        if (all_helm_ctrl == 1) {
+            keep_hunks++
+            print file "\t" loc "\t(directive Helm)\t" join_lines(eff_old, eff_old_cnt) "\t(absent - propre a Helm)" >> keep_out
+        } else {
+            action_hunks++
+            print file "\t" loc "\tSUPPRIMER?\t" join_lines(eff_old, eff_old_cnt) "\t(absent du template SAS)" >> action_out
         }
     }
 
@@ -534,6 +640,89 @@ END {
 }
 EOF
 
+# AWK 4 : Formateur de tableau ASCII multi-lignes (sans troncature)
+cat <<'EOF' > "$TMP_DIR/render_table.awk"
+function draw_sep(   c, i, s) {
+    s = "+"
+    for (c = 1; c <= ncols; c++) {
+        for (i = 1; i <= W[c] + 2; i++) s = s "-"
+        s = s "+"
+    }
+    print s
+}
+
+function wrap_cell(col_idx, text,   maxw, nseg, segs, s_idx, rem, cut, ch, pos) {
+    maxw = W[col_idx]
+    cell_h[col_idx] = 0
+    if (text == "") {
+        cell_lines[col_idx, ++cell_h[col_idx]] = ""
+        return
+    }
+    gsub(/<BR>/, "\n", text)
+    nseg = split(text, segs, "\n")
+    for (s_idx = 1; s_idx <= nseg; s_idx++) {
+        rem = segs[s_idx]
+        if (rem == "") {
+            cell_lines[col_idx, ++cell_h[col_idx]] = ""
+            continue
+        }
+        while (length(rem) > maxw) {
+            cut = maxw
+            for (pos = maxw; pos >= int(maxw * 0.55); pos--) {
+                ch = substr(rem, pos, 1)
+                if (ch == " " || ch == "/" || ch == ",") {
+                    cut = pos
+                    break
+                }
+            }
+            cell_lines[col_idx, ++cell_h[col_idx]] = substr(rem, 1, cut)
+            rem = substr(rem, cut + 1)
+            sub(/^ +/, "", rem)
+        }
+        if (length(rem) > 0) {
+            cell_lines[col_idx, ++cell_h[col_idx]] = rem
+        }
+    }
+}
+
+function print_row_from_cells(   max_h, c, r, line_out, val, pad_len, pad) {
+    max_h = 1
+    for (c = 1; c <= ncols; c++) {
+        if (cell_h[c] > max_h) max_h = cell_h[c]
+    }
+    for (r = 1; r <= max_h; r++) {
+        line_out = "|"
+        for (c = 1; c <= ncols; c++) {
+            val = (r <= cell_h[c]) ? cell_lines[c, r] : ""
+            pad_len = W[c] - length(val)
+            pad = (pad_len > 0) ? sprintf("%*s", pad_len, "") : ""
+            line_out = line_out " " val pad " |"
+        }
+        print line_out
+    }
+}
+
+BEGIN {
+    FS = "\t"
+    ncols = split(widths, W, ",")
+    split(headers, H, "|")
+    draw_sep()
+    for (c = 1; c <= ncols; c++) {
+        wrap_cell(c, H[c])
+    }
+    print_row_from_cells()
+    draw_sep()
+}
+
+NF >= 1 {
+    for (c = 1; c <= ncols; c++) {
+        wrap_cell(c, (c <= NF ? $c : ""))
+    }
+    print_row_from_cells()
+    draw_sep()
+}
+EOF
+
 # En-tête du rapport
 {
     echo "=============================================================================="
@@ -575,7 +764,6 @@ detect_lts_version() {
     local out_tmp="$TMP_DIR/lts_detect.txt"
     : > "$out_tmp"
 
-    # a) Recherche des métadonnées officielles SAS_CADENCE_* dans sas-bases
     local sb_cand=""
     for p in \
         "$target_dir/sas-bases/base/components/sas-deployment-metadata/kustomization.yaml" \
@@ -607,7 +795,6 @@ detect_lts_version() {
         echo "Cadence SAS : ${c_disp:-N/A} | $(printf '%s' "${c_name:-}" | tr '[:lower:]' '[:upper:]') ${c_ver:-} (Release: ${c_rel:-N/A}) [source: ${sb_cand#"$target_dir"/}]" >> "$out_tmp"
     fi
 
-    # b) Recherche d'archives .tgz ou noms de dossiers SASViyaV4_*_lts_*
     local tgz_list
     tgz_list=$(find "$target_dir" -maxdepth 3 \( -name "*.tgz" -o -name "*.tar.gz" -o -name "SASViyaV4*" \) 2>/dev/null | sort || true)
     if [ -n "$tgz_list" ]; then
@@ -619,7 +806,6 @@ $tgz_list
 EOF_TGZ
     fi
 
-    # c) Recherche dans les fichiers de viya/sas-deployment-generator/ (hors deploy/site-config et sas-bases)
     local meta_hits
     meta_hits=$(find "$target_dir" -maxdepth 2 -type f \
         ! -name "*.bak" ! -name "*.tgz" ! -name "*.tar.gz" \
@@ -636,7 +822,6 @@ $meta_hits
 EOF_HITS
     fi
 
-    # d) Vérification complémentaire dans ../chart (values.yaml / Chart.yaml) pour le repo Git
     if [ "$check_chart" = "true" ] && [ -d "$target_dir/../chart" ]; then
         local chart_dir
         chart_dir="$(cd "$target_dir/../chart" && pwd)"
@@ -652,7 +837,6 @@ EOF_CH
         fi
     fi
 
-    # Nom du dossier lui-même s'il contient l'information de version (ex: lts-2025.03 / 2026.03)
     local base_d
     base_d="$(basename "$target_dir")"
     if printf '%s' "$base_d" | grep -qiE "(20[0-9]{2}\.[0-9]{2}|lts|stable)"; then
@@ -683,7 +867,6 @@ detect_tls_info() {
         ' "$kust_f" >> "$tls_tmp"
     fi
 
-    # Recherche version sas-certframe ou TLS minVersion éventuelle
     local cert_hit
     cert_hit=$(grep -rnI --include="*.yaml" --include="*.yml" -m 5 -E "(newName:.*sas-certframe|newTag:.*certframe|TLSv1\.[23]|VersionTLS1[23]|MIN_TLS_VERSION)" "$label_dir" 2>/dev/null | head -n 5 || true)
     if [ -n "$cert_hit" ]; then
@@ -828,13 +1011,14 @@ if [ -s "$TMP_DIR/missing_in_git.txt" ]; then
     echo -e "  ${C_RED}[ALERTE] Références site-config introuvables dans le repo Git :${C_RESET}"
     while IFS='|' read -r kf ln cp; do
         echo -e "    ${C_RED}- Fichier $kf, ligne $ln : « $cp » est introuvable !${C_RESET}"
-        echo "  * Fichier $kf, ligne $ln : corriger ou supprimer la référence introuvable « $cp »" >> "$RECAP_KUST_BREAKING"
+        clean_cp="$(printf '%s' "$cp" | tr '\t' ' ')"
+        printf '%s\tL.%s\tCORRIGER\t%s\t(fichier introuvable dans Git)\n' "$kf" "$ln" "$clean_cp" >> "$TABLE1_STRUCTURAL_TSV"
     done < "$TMP_DIR/missing_in_git.txt"
 fi
 
 if [ "$UNUSED_COUNT" -gt 0 ]; then
     echo ""
-    echo -e "  ${C_CYAN}[INFO] Fichiers présents dans site-config/ mais non utilisés dans kustomization.yaml (ignorés pour la comparaison) :${C_RESET}"
+    echo -e "  ${C_CYAN}[INFO] Fichiers présents dans site-config/ mais non utilisés dans kustomization.yaml (ignorés) :${C_RESET}"
     sed 's/^/    - /' "$TMP_DIR/unused_siteconfig.txt"
     {
         echo ""
@@ -855,12 +1039,13 @@ if [ -n "$NEW_SAS_BASES_ROOT" ] && [ -s "$TMP_DIR/used_sas_bases.txt" ]; then
             SB_MISSING=$((SB_MISSING + 1))
             sb_base="$(basename "$sb_sub")"
             suggestion=$(cd "$NEW_SAS_BASES_ROOT" && find . -name "$sb_base" 2>/dev/null | sed 's|^\./|sas-bases/|' | head -n 1 || true)
+            clean_raw="$(printf '%s' "$raw_cand" | tr '\t' ' ')"
             if [ -n "$suggestion" ]; then
-                echo -e "    ${C_RED}[DÉPLACÉ]${C_RESET} Fichier ${C_BOLD}$kf${C_RESET}, ligne ${C_BOLD}$ln${C_RESET} : « $raw_cand » n'existe plus -> nouveau chemin probable : ${C_GREEN}$suggestion${C_RESET}"
-                echo "  * Fichier $kf, ligne $ln : remplacer « $raw_cand » par « $suggestion » (déplacé dans le nouveau sas-bases)" >> "$RECAP_KUST_BREAKING"
+                echo -e "    ${C_RED}[DÉPLACÉ]${C_RESET} Fichier ${C_BOLD}$kf${C_RESET}, ligne ${C_BOLD}$ln${C_RESET} : « $raw_cand » -> ${C_GREEN}$suggestion${C_RESET}"
+                printf '%s\tL.%s\tREMPLACER\t%s\t%s\n' "$kf" "$ln" "$clean_raw" "$suggestion" >> "$TABLE1_STRUCTURAL_TSV"
             else
-                echo -e "    ${C_RED}[SUPPRIMÉ]${C_RESET} Fichier ${C_BOLD}$kf${C_RESET}, ligne ${C_BOLD}$ln${C_RESET} : « $raw_cand » n'existe plus dans le nouveau sas-bases !"
-                echo "  * Fichier $kf, ligne $ln : supprimer ou remplacer « $raw_cand » (supprimé du nouveau sas-bases)" >> "$RECAP_KUST_BREAKING"
+                echo -e "    ${C_RED}[SUPPRIMÉ]${C_RESET} Fichier ${C_BOLD}$kf${C_RESET}, ligne ${C_BOLD}$ln${C_RESET} : « $raw_cand » n'existe plus dans sas-bases !"
+                printf '%s\tL.%s\tSUPPRIMER\t%s\t(supprime du nouveau sas-bases)\n' "$kf" "$ln" "$clean_raw" >> "$TABLE1_STRUCTURAL_TSV"
             fi
         fi
     done < "$TMP_DIR/used_sas_bases.txt"
@@ -873,7 +1058,7 @@ fi
 # ------------------------------------------------------------------------------
 # 4. Indexation du nouvel asset et comparaison des YAML actifs de site-config/
 # ------------------------------------------------------------------------------
-section "3. COMPARAISON DES YAML ACTIFS DE SITE-CONFIG AVEC LA NOUVELLE RELEASE"
+section "3. ANALYSE DES YAML ACTIFS DE SITE-CONFIG FACE À LA NOUVELLE RELEASE"
 
 (cd "$NEW_ASSET_DIR" && find . -type f \( -name "*.yaml" -o -name "*.yml" \) | sed 's|^\./||' | sort) > "$TMP_DIR/new_all_yamls.txt"
 awk -F'/' '{ print $NF "\t" $0 }' "$TMP_DIR/new_all_yamls.txt" > "$TMP_DIR/new_by_base.tsv"
@@ -895,7 +1080,6 @@ find_matching_new_file() {
     local bname
     bname="$(basename "$rel_in_deploy")"
 
-    # 1. Correspondance directe de chemin relatif (si le nouvel asset a une arborescence site-config)
     if [ -f "$NEW_ASSET_DIR/$rel_in_deploy" ]; then
         printf '%s' "$rel_in_deploy"
         return 0
@@ -909,11 +1093,9 @@ find_matching_new_file() {
         return 0
     fi
 
-    # 2. Recherche par nom de fichier exact dans l'index (sas-bases/examples, overlays, etc.)
     local cands_file="$TMP_DIR/cands.txt"
     awk -F'\t' -v b="$bname" '$1 == b { print $2 }' "$TMP_DIR/new_by_base.tsv" > "$cands_file"
 
-    # 3. Fallback pour les fichiers renommés pour une instance dédiée (ex: experimentation -> default)
     if [ ! -s "$cands_file" ]; then
         local norm1 norm2 norm3
         norm1="$(printf '%s' "$bname" | sed 's/experimentation/default/g')"
@@ -957,8 +1139,8 @@ find_matching_new_file() {
 }
 
 COUNT_IDENTICAL=0
-COUNT_CUSTOM_ONLY=0
-COUNT_ACTION_NEEDED=0
+COUNT_PARAMS_ONLY=0
+COUNT_STRUCTURAL=0
 COUNT_NO_MATCH=0
 
 while IFS= read -r rel_path; do
@@ -975,8 +1157,8 @@ while IFS= read -r rel_path; do
     new_file="$NEW_ASSET_DIR/$matched_rel"
     udiff_tmp="$TMP_DIR/sc.udiff"
     ndiff_tmp="$TMP_DIR/sc.ndiff"
-    f_actions="$TMP_DIR/sc_actions.txt"
-    f_keep="$TMP_DIR/sc_keep.txt"
+    f_actions="$TMP_DIR/sc_actions.tsv"
+    f_keep="$TMP_DIR/sc_keep.tsv"
     f_stats="$TMP_DIR/sc_stats.txt"
 
     if diff -u "$git_file" "$new_file" > "$udiff_tmp" 2>&1; then
@@ -991,7 +1173,6 @@ while IFS= read -r rel_path; do
     : > "$f_keep"
 
     awk -v file="$rel_path" \
-        -v ref_file="$matched_rel" \
         -v action_out="$f_actions" \
         -v keep_out="$f_keep" \
         -v stats_out="$f_stats" \
@@ -1000,105 +1181,79 @@ while IFS= read -r rel_path; do
     IFS='|' read -r action_hunks keep_hunks comment_hunks < "$f_stats"
 
     if [ "$action_hunks" -eq 0 ]; then
-        COUNT_CUSTOM_ONLY=$((COUNT_CUSTOM_ONLY + 1))
-        echo -e "  ${C_GREEN}[OK - CUSTOM LOCALE SEULE]${C_RESET}       $rel_path  ${C_CYAN}(<- $matched_rel | ${keep_hunks} valeur(s) custom)${C_RESET}"
+        COUNT_PARAMS_ONLY=$((COUNT_PARAMS_ONLY + 1))
+        echo -e "  ${C_GREEN}[OK - VARIABLES/PARAMÈTRES SEULS]${C_RESET} $rel_path  ${C_CYAN}(<- $matched_rel | ${keep_hunks} paramètre(s))${C_RESET}"
         {
             echo ""
-            echo "--- [OK - CUSTOM LOCALE SEULE] $rel_path (<- $matched_rel) ---"
+            echo "--- [OK - VARIABLES/PARAMÈTRES SEULS] $rel_path (<- $matched_rel) ---"
             cat "$udiff_tmp"
         } >> "$REPORT_FILE"
     else
-        COUNT_ACTION_NEEDED=$((COUNT_ACTION_NEEDED + 1))
-        lines=$(wc -l < "$udiff_tmp" | tr -d ' ')
-        echo -e "  ${C_YELLOW}[ÉCARTS À VÉRIFIER]${C_RESET}              ${C_BOLD}$rel_path${C_RESET}  ${C_CYAN}(<- $matched_rel | ${action_hunks} écart(s) SAS)${C_RESET}"
+        COUNT_STRUCTURAL=$((COUNT_STRUCTURAL + 1))
+        echo -e "  ${C_YELLOW}[MODIF STRUCTURANTE]${C_RESET}             ${C_BOLD}$rel_path${C_RESET}  ${C_CYAN}(<- $matched_rel | ${action_hunks} modif(s) structurante(s), ${keep_hunks} paramètre(s))${C_RESET}"
         {
             echo ""
-            echo "--- [ÉCARTS À VÉRIFIER] $rel_path (comparé à $matched_rel) ---"
+            echo "--- [MODIF STRUCTURANTE] $rel_path (comparé à $matched_rel) ---"
             cat "$udiff_tmp"
             echo ""
         } >> "$REPORT_FILE"
 
-        if [ "$SHOW_FULL" = true ] || [ "$lines" -le 120 ]; then
+        if [ "$SHOW_FULL" = true ]; then
             sed 's/^/      /' "$udiff_tmp"
             echo ""
-        else
-            echo -e "      ${C_CYAN}(Diff de ${lines} lignes masqué à l'écran -> complet dans $REPORT_FILE ou via --full)${C_RESET}"
-        fi
-
-        {
-            echo "  --- $rel_path (réf nouvel asset : $matched_rel) ---"
-            cat "$f_actions"
-        } >> "$RECAP_ACTIONS_FULL"
-
-        if [ "$SHOW_FULL" = true ] || [ "$action_hunks" -le 25 ]; then
-            {
-                echo -e "  ${C_BOLD}--- $rel_path ${C_CYAN}(réf : $matched_rel)${C_RESET} ${C_BOLD}---${C_RESET}"
-                cat "$f_actions"
-            } >> "$RECAP_ACTIONS_SCREEN"
-        else
-            echo "  * Fichier $rel_path (réf : $matched_rel) : ${action_hunks} blocs d'écarts à vérifier (détail ligne par ligne dans $REPORT_FILE)" >> "$RECAP_ACTIONS_SCREEN"
         fi
     fi
 
+    if [ -s "$f_actions" ]; then
+        cat "$f_actions" >> "$TABLE1_STRUCTURAL_TSV"
+    fi
     if [ -s "$f_keep" ]; then
-        cat "$f_keep" >> "$RECAP_KEEP"
+        cat "$f_keep" >> "$TABLE2_PARAMS_TSV"
     fi
 done < "$TMP_DIR/active_siteconfig.txt"
 
 # ------------------------------------------------------------------------------
-# 5. Récapitulatif final des modifications à apporter dans Git / Bitbucket
+# 5. Affichage des deux tableaux récapitulatifs finaux
 # ------------------------------------------------------------------------------
-section "4. RÉCAPITULATIF DES MODIFICATIONS À APPORTER DANS GIT / BITBUCKET"
+section "4. TABLEAUX RÉCAPITULATIFS"
 
-echo -e "  Synthèse des ${C_BOLD}${ACTIVE_COUNT}${C_RESET} fichiers actifs de site-config/ :"
-echo -e "    - Identiques au nouvel asset               : ${C_GREEN}${COUNT_IDENTICAL}${C_RESET}"
-echo -e "    - Structure SAS inchangée (customs seules) : ${C_GREEN}${COUNT_CUSTOM_ONLY}${C_RESET}"
-echo -e "    - Avec écarts SAS / valeurs à vérifier     : ${C_YELLOW}${COUNT_ACTION_NEEDED}${C_RESET}"
-echo -e "    - 100% custom Git (sans équivalent SAS)    : ${C_CYAN}${COUNT_NO_MATCH}${C_RESET}"
+STRUCT_ROW_COUNT=$(wc -l < "$TABLE1_STRUCTURAL_TSV" | tr -d ' ')
+PARAM_ROW_COUNT=$(wc -l < "$TABLE2_PARAMS_TSV" | tr -d ' ')
+
+# --- TABLEAU 1 : Modifications structurantes à apporter ---
 echo ""
+echo -e "${C_BOLD}${C_YELLOW}TABLEAU 1 : RÉCAPITULATIF DES MODIFICATIONS STRUCTURANTES À APPORTER (${STRUCT_ROW_COUNT})${C_RESET}"
+echo -e "\nTABLEAU 1 : RECAPITULATIF DES MODIFICATIONS STRUCTURANTES A APPORTER ($STRUCT_ROW_COUNT)" >> "$REPORT_FILE"
 
-# A) Customisations détectées à conserver (affiché avant les actions pour garder les actions visibles en bas d'écran)
-if [ -s "$RECAP_KEEP" ]; then
-    KEEP_LINES=$(wc -l < "$RECAP_KEEP" | tr -d ' ')
-    echo -e "${C_BOLD}${C_CYAN}A) Customisations locales détectées (À CONSERVER dans vos fichiers site-config) :${C_RESET}"
-    if [ "$SHOW_FULL" = true ] || [ "$KEEP_LINES" -le 25 ]; then
-        cat "$RECAP_KEEP"
-    else
-        head -n 20 "$RECAP_KEEP"
-        echo -e "  ${C_CYAN}... (${KEEP_LINES} lignes au total — liste intégrale enregistrée dans $REPORT_FILE, ou relancez avec --full)${C_RESET}"
-    fi
-    {
-        echo ""
-        echo "A) Customisations locales détectées (À CONSERVER) :"
-        cat "$RECAP_KEEP"
-    } >> "$REPORT_FILE"
-    echo ""
-fi
-
-# B) Références kustomization.yaml cassées ou déplacées dans sas-bases
-if [ -s "$RECAP_KUST_BREAKING" ]; then
-    echo -e "${C_BOLD}${C_RED}B) Mises à jour requises dans kustomization.yaml (chemins déplacés/supprimés) :${C_RESET}"
-    cat "$RECAP_KUST_BREAKING"
-    {
-        echo ""
-        echo "B) Mises à jour requises dans kustomization.yaml :"
-        cat "$RECAP_KUST_BREAKING"
-    } >> "$REPORT_FILE"
-    echo ""
-fi
-
-# C) Modifications / vérifications ligne par ligne sur les YAML actifs de site-config
-echo -e "${C_BOLD}${C_YELLOW}C) Modifications / écarts SAS à reporter ou vérifier dans site-config/ :${C_RESET}"
-echo -e "\nC) Modifications / écarts SAS à reporter ou vérifier dans site-config/ :" >> "$REPORT_FILE"
-
-if [ -s "$RECAP_ACTIONS_SCREEN" ]; then
-    cat "$RECAP_ACTIONS_SCREEN"
-    cat "$RECAP_ACTIONS_FULL" >> "$REPORT_FILE"
+if [ -s "$TABLE1_STRUCTURAL_TSV" ]; then
+    awk -v widths="38,11,10,35,35" \
+        -v headers="Fichier (Git)|Ligne(s)|Action|Actuel (Git)|Attendu (Nouvel Asset SAS)" \
+        -f "$TMP_DIR/render_table.awk" "$TABLE1_STRUCTURAL_TSV" | tee -a "$REPORT_FILE"
 else
-    echo -e "  ${C_GREEN}Aucun écart structurel détecté sur vos YAML actifs par rapport à la nouvelle release SAS !${C_RESET}"
-    echo "  Aucun écart structurel détecté." >> "$REPORT_FILE"
+    echo -e "  ${C_GREEN}Aucune modification structurante à apporter sur vos fichiers actifs !${C_RESET}"
+    echo "  Aucune modification structurante a apporter sur vos fichiers actifs." >> "$REPORT_FILE"
 fi
 
+# --- TABLEAU 2 : Rappel des valeurs de paramètres / variables non structurantes ---
 echo ""
-echo -e "${C_BOLD}Rapport complet enregistré dans :${C_RESET} ${C_CYAN}$REPORT_FILE${C_RESET}"
+echo -e "${C_BOLD}${C_CYAN}TABLEAU 2 : RAPPEL DES VALEURS DE PARAMÈTRES & VARIABLES - NON STRUCTURANT (${PARAM_ROW_COUNT})${C_RESET}"
+echo -e "\nTABLEAU 2 : RAPPEL DES VALEURS DE PARAMETRES & VARIABLES - NON STRUCTURANT ($PARAM_ROW_COUNT)" >> "$REPORT_FILE"
+
+if [ -s "$TABLE2_PARAMS_TSV" ]; then
+    awk -v widths="38,10,21,33,33" \
+        -v headers="Fichier (Git)|Ligne(s)|Parametre / Cle|Valeur Git (Actuelle)|Placeholder / Defaut SAS" \
+        -f "$TMP_DIR/render_table.awk" "$TABLE2_PARAMS_TSV" | tee -a "$REPORT_FILE"
+else
+    echo "  (Aucune différence de paramètre ou variable détectée)"
+    echo "  (Aucune difference de parametre ou variable detectee)" >> "$REPORT_FILE"
+fi
+
+# --- Synthèse courte en pied de page ---
+echo ""
+echo -e "${C_BOLD}Synthèse finale (${ACTIVE_COUNT} YAML actifs analysés) :${C_RESET}"
+echo -e "  - Fichiers identiques                         : ${C_GREEN}${COUNT_IDENTICAL}${C_RESET}"
+echo -e "  - Fichiers avec paramètres/variables seuls    : ${C_GREEN}${COUNT_PARAMS_ONLY}${C_RESET} (${PARAM_ROW_COUNT} paramètre(s) rappelés dans le Tableau 2)"
+echo -e "  - Fichiers avec modifications structurantes   : ${C_YELLOW}${COUNT_STRUCTURAL}${C_RESET} (${STRUCT_ROW_COUNT} entrée(s) à traiter dans le Tableau 1)"
+echo -e "  - Fichiers 100% custom Git (sans réf. SAS)    : ${C_CYAN}${COUNT_NO_MATCH}${C_RESET}"
+echo -e "  - Rapport complet (tableaux + diffs unifiés)  : ${C_CYAN}${REPORT_FILE}${C_RESET}"
 echo ""

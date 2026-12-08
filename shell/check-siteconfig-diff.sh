@@ -60,6 +60,9 @@ EOF
     exit 0
 }
 
+DEFAULT_GIT_DIR="/applis/viya4/covea.sas.viya.helm/viya/sas-deployment-generator/deploy/site-config"
+DEFAULT_NEW_DIR="/applis/viya4/asset-2026-03/"
+
 SHOW_FULL=false
 RAW_GIT_DIR=""
 RAW_NEW_DIR=""
@@ -91,6 +94,9 @@ normalize_path() {
     p="${p%\'}"
     p="${p#\'}"
     p="${p/#\~/$HOME}"
+    if [ "$p" != "/" ]; then
+        p="${p%/}"
+    fi
     printf '%s' "$p"
 }
 
@@ -119,8 +125,15 @@ echo -e "${C_BOLD}==============================================================
 while true; do
     if [ -z "$RAW_GIT_DIR" ]; then
         echo ""
-        echo -e "${C_CYAN}1) Indiquez le chemin Git (ex: .../sas-deployment-generator/deploy ou .../deploy/site-config) :${C_RESET}"
-        read -e -r -p "   Path Source Git > " RAW_GIT_DIR || exit 1
+        echo -e "${C_CYAN}1) Chemin Source Git :${C_RESET}"
+        echo -e "   Valeur par défaut : ${C_BOLD}${DEFAULT_GIT_DIR}${C_RESET}"
+        read -e -r -p "   [Entrée] pour conserver, ou saisir un nouveau chemin > " INPUT_GIT_DIR || exit 1
+        INPUT_GIT_DIR="$(normalize_path "$INPUT_GIT_DIR")"
+        if [ -z "$INPUT_GIT_DIR" ]; then
+            RAW_GIT_DIR="$DEFAULT_GIT_DIR"
+        else
+            RAW_GIT_DIR="$INPUT_GIT_DIR"
+        fi
     fi
     RAW_GIT_DIR="$(normalize_path "$RAW_GIT_DIR")"
 
@@ -160,8 +173,15 @@ done
 while true; do
     if [ -z "$RAW_NEW_DIR" ]; then
         echo ""
-        echo -e "${C_CYAN}2) Indiquez le chemin du nouveau référentiel d'assets (contenant sas-bases et/ou site-config) :${C_RESET}"
-        read -e -r -p "   Path Nouveaux Assets > " RAW_NEW_DIR || exit 1
+        echo -e "${C_CYAN}2) Chemin du nouveau référentiel d'assets (sas-bases / site-config) :${C_RESET}"
+        echo -e "   Valeur par défaut : ${C_BOLD}${DEFAULT_NEW_DIR}${C_RESET}"
+        read -e -r -p "   [Entrée] pour conserver, ou saisir un nouveau chemin > " INPUT_NEW_DIR || exit 1
+        INPUT_NEW_DIR="$(normalize_path "$INPUT_NEW_DIR")"
+        if [ -z "$INPUT_NEW_DIR" ]; then
+            RAW_NEW_DIR="$DEFAULT_NEW_DIR"
+        else
+            RAW_NEW_DIR="$INPUT_NEW_DIR"
+        fi
     fi
     RAW_NEW_DIR="$(normalize_path "$RAW_NEW_DIR")"
 

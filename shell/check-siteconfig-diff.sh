@@ -11,14 +11,18 @@
 #   4) Afficher à la fin DEUX TABLEAUX :
 #        - Tableau 1 : Récapitulatif des modifications STRUCTURANTES à apporter
 #        - Tableau 2 : Rappel des valeurs de paramètres / variables (non structurant)
+#   5) [opt-in --apply] Proposer, modification par modification, de les
+#      appliquer ou non dans le repo Git (avec prévisualisation, vérification
+#      et sauvegarde .bak-apply).
 #
-# Usage : ./check-siteconfig-diff.sh [--full]
-# ==============================================================================
+# Usage : ./check-siteconfig-diff.sh [--full] [--apply]
+# =============================================================================
 
 set -uo pipefail
 
 # Couleurs (désactivées automatiquement si la sortie est redirigée)
 if [ -t 1 ]; then
+    USE_COLOR_TTY="1"
     C_RESET="\033[0m"
     C_BOLD="\033[1m"
     C_BLUE="\033[1;34m"
@@ -26,7 +30,11 @@ if [ -t 1 ]; then
     C_YELLOW="\033[1;33m"
     C_RED="\033[1;31m"
     C_CYAN="\033[0;36m"
+    C_BG_RED="\033[1;97;48;5;160m"
+    C_BG_ORANGE="\033[1;30;48;5;208m"
+    C_BG_YELLOW="\033[1;30;48;5;226m"
 else
+    USE_COLOR_TTY="0"
     C_RESET=""
     C_BOLD=""
     C_BLUE=""
@@ -34,11 +42,14 @@ else
     C_YELLOW=""
     C_RED=""
     C_CYAN=""
+    C_BG_RED=""
+    C_BG_ORANGE=""
+    C_BG_YELLOW=""
 fi
 
 usage() {
     cat <<EOF
-Usage: $0 [--full] [CHEMIN_GIT_DEPLOY_OU_SITE_CONFIG] [CHEMIN_NOUVEAUX_ASSETS]
+Usage: $0 [--full] [--apply] [CHEMIN_GIT_DEPLOY_OU_SITE_CONFIG] [CHEMIN_NOUVEAUX_ASSETS]
 
 Si les chemins ne sont pas passés en arguments, le script les demande
 interactivement (avec autocomplétion via la touche Tab).
@@ -52,9 +63,14 @@ Arguments optionnels :
 Options :
   --full    Affiche également les diffs unifiés complets dans la section 3
             (en plus des deux tableaux récapitulatifs finaux).
+  --apply   EN MODE MODIFICATION : après les deux tableaux, propose pour
+            chaque modification STRUCTURANTE de l'appliquer ou non dans le
+            repo Git. Chaque action est prévisualisée (avant/après), vérifiée
+            et le fichier est sauvegardé (.<fichier>.bak-apply) avant écriture.
+            Sans cette option, le script reste en LECTURE SEULE.
   -h|--help Affiche cette aide.
 
-Note : Ce script est strictement en LECTURE SEULE.
+Note : Sans --apply, le script est strictement en LECTURE SEULE.
        Un rapport complet est enregistré dans diff_siteconfig_YYYYMMDD_HHMMSS.log
 EOF
     exit 0
@@ -64,6 +80,7 @@ DEFAULT_GIT_DIR="/applis/viya4/covea.sas.viya.helm/viya/sas-deployment-generator
 DEFAULT_NEW_DIR="/applis/viya4/asset-2026-03/"
 
 SHOW_FULL=false
+APPLY_MODE=false
 RAW_GIT_DIR=""
 RAW_NEW_DIR=""
 
@@ -71,6 +88,9 @@ for arg in "$@"; do
     case "$arg" in
         --full)
             SHOW_FULL=true
+            ;;
+        --apply)
+            APPLY_MODE=true
             ;;
         -h|--help)
             usage
@@ -235,6 +255,194 @@ TABLE1_STRUCTURAL_TSV="$TMP_DIR/table1_structural.tsv"
 TABLE2_PARAMS_TSV="$TMP_DIR/table2_params.tsv"
 : > "$TABLE1_STRUCTURAL_TSV"
 : > "$TABLE2_PARAMS_TSV"
+
+# ------------------------------------------------------------------------------
+# Infrastructure d'application interactive (--apply)
+#   Chaque action applicatable est décrite par 4 fichiers dans APPLY_DIR :
+#     <id>.op    -> R (remplacer bloc) | I (insérer après) | D (supprimer bloc) | S (remplacer chaîne)
+#     <id>.meta  -> gfile <TAB> ostart <TAB> ocount <TAB> ncnt
+#     <id>.old   -> contenu actuel (bloc ou chaîne) pour vérification
+#     <id>.new   -> nouveau contenu (bloc ou chaîne)
+# ------------------------------------------------------------------------------
+APPLY_DIR="$TMP_DIR/apply"
+mkdir -p "$APPLY_DIR"
+APPLY_BACKUP_DIR="$(pwd)/apply_backups_$(date +%Y%m%d_%H%M%S)"
+APPLY_OK_COUNT=0
+APPLY_SKIP_COUNT=0
+APPLY_REJECT_COUNT=0
+BSEQ=0
+FILE_SEQ=0
+
+# Émet un enregistrement d'action côté Bash (ex: sas-bases déplacés -> op S).
+bash_emit_apply() {
+    local op="$1" gfile="$2" ostart="$3" ocount="$4" ncnt="$5" oldcontent="$6" newcontent="$7"
+    BSEQ=$((BSEQ + 1))
+    local id base
+    id="$(printf 'B%04d' "$BSEQ")"
+    base="$APPLY_DIR/$id"
+    printf '%s' "$op" > "$base.op"
+    printf '%s\t%s\t%s\t%s\n' "$gfile" "$ostart" "$ocount" "$ncnt" > "$base.meta"
+    printf '%s' "$oldcontent" > "$base.old"
+    printf '%s' "$newcontent" > "$base.new"
+}
+
+# Vérifie que le bloc actuel du fichier Git correspond à l'enregistrement .old.
+verify_block() {
+    local gfile="$1" s="$2" c="$3" oldf="$4"
+    [ "$c" -le 0 ] && return 0
+    [ -f "$oldf" ] || return 0
+    local actual
+    actual="$(mktemp)"
+    sed -n "${s},$((s + c - 1))p" "$gfile" > "$actual"
+    local rc=1
+    if diff -q "$oldf" "$actual" >/dev/null 2>&1; then
+        rc=0
+    fi
+    rm -f "$actual"
+    return $rc
+}
+
+# Applique une action (id) au fichier Git, avec sauvegarde .bak-apply.
+do_apply() {
+    local id="$1"
+    local base="$APPLY_DIR/$id"
+    local op gfile ostart ocount ncnt
+    op="$(cat "$base.op" 2>/dev/null)"
+    gfile="$(cut -f1 "$base.meta" 2>/dev/null)"
+    ostart="$(cut -f2 "$base.meta" 2>/dev/null)"
+    ocount="$(cut -f3 "$base.meta" 2>/dev/null)"
+    ncnt="$(cut -f4 "$base.meta" 2>/dev/null)"
+
+    if [ -z "$op" ] || [ -z "$gfile" ] || [ -z "$ostart" ]; then
+        echo -e "   ${C_RED}[ÉCHEC] enregistrement d'action invalide ($id).${C_RESET}"
+        return 1
+    fi
+    if [ ! -f "$gfile" ]; then
+        echo -e "   ${C_RED}[ÉCHEC] fichier introuvable : $gfile${C_RESET}"
+        return 1
+    fi
+
+    local oldstr newstr
+    oldstr="$(cat "$base.old" 2>/dev/null)"
+    newstr="$(cat "$base.new" 2>/dev/null)"
+
+    local tmp
+    tmp="$(mktemp)"
+
+    case "$op" in
+        R|D)
+            if ! verify_block "$gfile" "$ostart" "$ocount" "$base.old"; then
+                echo -e "   ${C_YELLOW}[SAUTÉ] le bloc actuel ne correspond plus (déjà modifié ?) -> à faire manuellement.${C_RESET}"
+                rm -f "$tmp"
+                return 1
+            fi
+            ;;
+        S)
+            if ! sed -n "${ostart}p" "$gfile" | grep -qF -- "$oldstr"; then
+                echo -e "   ${C_YELLOW}[SAUTÉ] chaîne non trouvée à la ligne $ostart -> à faire manuellement.${C_RESET}"
+                rm -f "$tmp"
+                return 1
+            fi
+            ;;
+    esac
+
+    case "$op" in
+        R)
+            awk -v s="$ostart" -v c="$ocount" -v newf="$base.new" '
+                BEGIN { n = 0; while ((getline l < newf) > 0) { ins[n++] = l } close(newf) }
+                { if (NR >= s && NR < s + c) { if (!done) { for (i = 0; i < n; i++) print ins[i]; done = 1 } next } ; print }
+            ' "$gfile" > "$tmp"
+            ;;
+        I)
+            awk -v s="$ostart" -v newf="$base.new" '
+                BEGIN { n = 0; while ((getline l < newf) > 0) { ins[n++] = l } close(newf) }
+                { print }
+                NR == s { for (i = 0; i < n; i++) print ins[i] }
+            ' "$gfile" > "$tmp"
+            ;;
+        D)
+            awk -v s="$ostart" -v c="$ocount" ' !(NR >= s && NR < s + c) { print } ' "$gfile" > "$tmp"
+            ;;
+        S)
+            awk -v ln="$ostart" -v old="$oldstr" -v new="$newstr" '
+                { if (NR == ln) { line = $0; idx = index(line, old); if (idx > 0) line = substr(line, 1, idx - 1) new substr(line, idx + length(old)); print line } else { print } }
+            ' "$gfile" > "$tmp"
+            ;;
+        *)
+            echo -e "   ${C_RED}[ÉCHEC] opération inconnue : $op${C_RESET}"
+            rm -f "$tmp"
+            return 1
+            ;;
+    esac
+
+    if [ ! -f "$tmp" ]; then
+        echo -e "   ${C_RED}[ÉCHEC] génération du nouveau contenu impossible.${C_RESET}"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    mkdir -p "$APPLY_BACKUP_DIR"
+    local bname
+    # Nom unique (chemin complet avec / remplacés) pour éviter les collisions entre fichiers de même nom
+    bname="$(printf '%s' "$gfile" | sed 's|^/||; s|/|__|g').bak-apply"
+    cp -f "$gfile" "$APPLY_BACKUP_DIR/$bname" 2>/dev/null || true
+    if cat "$tmp" > "$gfile" 2>/dev/null; then
+        rm -f "$tmp"
+        echo -e "   ${C_GREEN}[APPLIQUÉ] $gfile${C_RESET}  ${C_CYAN}(backup : $APPLY_BACKUP_DIR/$bname)${C_RESET}"
+        return 0
+    else
+        rm -f "$tmp"
+        echo -e "   ${C_RED}[ÉCHEC] écriture refusée sur $gfile${C_RESET}"
+        return 1
+    fi
+}
+
+# Affiche l'action et demande si on l'applique (o / n / a / q).
+prompt_apply() {
+    local id="$1"
+    local base="$APPLY_DIR/$id"
+    local op gfile ostart
+    op="$(cat "$base.op" 2>/dev/null)"
+    gfile="$(cut -f1 "$base.meta" 2>/dev/null)"
+    ostart="$(cut -f2 "$base.meta" 2>/dev/null)"
+
+    local op_label
+    case "$op" in
+        R) op_label="REMPLACER le bloc" ;;
+        I) op_label="AJOUTER après la ligne" ;;
+        D) op_label="SUPPRIMER le bloc" ;;
+        S) op_label="REMPLACER la chaîne" ;;
+        *) op_label="ACTION" ;;
+    esac
+
+    echo ""
+    echo -e "  ${C_BOLD}➤ $op_label — $gfile${C_RESET}  ${C_CYAN}(ligne $ostart)${C_RESET}"
+    if [ -s "$base.old" ]; then
+        echo -e "   ${C_RED}-- Actuel (Git) --${C_RESET}"
+        sed 's/^/      /' "$base.old"
+    fi
+    if [ -s "$base.new" ]; then
+        echo -e "   ${C_GREEN}-- Nouveau (SAS) --${C_RESET}"
+        sed 's/^/      /' "$base.new"
+    fi
+
+    if [ "$APPLY_ALL" = true ]; then
+        if do_apply "$id"; then APPLY_OK_COUNT=$((APPLY_OK_COUNT + 1)); else APPLY_SKIP_COUNT=$((APPLY_SKIP_COUNT + 1)); fi
+        return 0
+    fi
+
+    local ans
+    while true; do
+        read -r -p "   Appliquer cette modification ? [O]ui / [n]on / [a]Tout le reste / [q]uitter > " ans
+        case "$ans" in
+            [Oo]*) if do_apply "$id"; then APPLY_OK_COUNT=$((APPLY_OK_COUNT + 1)); else APPLY_SKIP_COUNT=$((APPLY_SKIP_COUNT + 1)); fi; return 0 ;;
+            [Nn]*) APPLY_REJECT_COUNT=$((APPLY_REJECT_COUNT + 1)); return 0 ;;
+            [Aa]*) APPLY_ALL=true; continue ;;
+            [Qq]*) APPLY_ABORT_ALL=true; return 1 ;;
+            *) echo "   (répondez : o / n / a / q)" ;;
+        esac
+    done
+}
 
 # ------------------------------------------------------------------------------
 # Préparation des scripts AWK embarqués
@@ -452,7 +660,145 @@ function is_structural_schema_key(bk, oval, nval) {
 }
 
 function is_known_param_key(bk) {
-    return (bk ~ /^(value|storage|storageClassName|cpu|memory|ephemeral-storage|workers|replicas|backupNodes|server|namespace|host|hosts|domain|port|runAsUser|runAsGroup|fsGroup|timeout|retention|schedule|capacity|size|minAvailable|maxUnavailable|name|casServerName|instance)$/)
+    return (bk ~ /^(value|storage|storageClassName|claimName|secretName|configMapName|cpu|memory|ephemeral-storage|workers|replicas|backupNodes|server|namespace|host|hosts|domain|port|runAsUser|runAsGroup|fsGroup|supplementalGroups|timeout|retention|schedule|capacity|size|minAvailable|maxUnavailable|name|casServerName|instance|url|uri|ip|address|email|commonName)$/)
+}
+
+function is_valid_sas_jsonpath(p,   i) {
+    if (p in sas_paths) return 1
+    for (i = 1; i <= sas_pref_cnt; i++) {
+        if (index(p, sas_path_prefixes[i]) == 1) return 1
+    }
+    return 0
+}
+
+function old_block_respects_sas_paths(arr, cnt,   i, k, v) {
+    for (i = 1; i <= cnt; i++) {
+        k = bare_key(yaml_key(arr[i]))
+        v = yaml_val(arr[i])
+        if (k == "path" && v ~ /^\//) {
+            if (!is_valid_sas_jsonpath(v)) return 0
+        }
+    }
+    return 1
+}
+
+function is_map_header_only(s) {
+    return (yaml_key(s) != "" && yaml_val(s) == "")
+}
+
+# Verifie si un bloc "c" (meme asymetrique, ex: nfs {{ HOST }} -> persistentVolumeClaim ou blocs repetes)
+# n'est qu'une substitution normale de variables/placeholders SAS sans ecart structurel
+function is_new_block_parameterized(o_arr, o_cnt, n_arr, n_cnt,   i, in_old, o_keys, nl, nk, bk, var_leaves, param_leaves, unmatched_leaves, has_old_var) {
+    if (!old_block_respects_sas_paths(o_arr, o_cnt)) return 0
+
+    has_old_var = 0
+    for (i = 1; i <= o_cnt; i++) {
+        in_old[trim(o_arr[i])] = 1
+        if (has_var_or_placeholder(o_arr[i])) has_old_var = 1
+        nk = bare_key(yaml_key(o_arr[i]))
+        if (nk != "") o_keys[nk] = 1
+    }
+
+    var_leaves = 0
+    param_leaves = 0
+    unmatched_leaves = 0
+
+    for (i = 1; i <= n_cnt; i++) {
+        nl = n_arr[i]
+        if (is_map_header_only(nl)) continue
+
+        if (has_var_or_placeholder(nl)) {
+            var_leaves++
+        } else if (trim(nl) in in_old) {
+            # Ligne structurelle identique des deux cotes (ex: - op: add, path: /spec/...)
+        } else {
+            bk = bare_key(yaml_key(nl))
+            if (bk != "" && is_known_param_key(bk) && (bk in o_keys)) {
+                param_leaves++
+            } else {
+                unmatched_leaves++
+            }
+        }
+    }
+
+    if (unmatched_leaves == 0 && (var_leaves > 0 || param_leaves > 0 || has_old_var == 1)) {
+        return 1
+    }
+    return 0
+}
+
+# Verifie si un bloc "d" (lignes en plus dans Git) correspond simplement a la repetition
+# d'operations d'un template SAS parametrable (ex: plusieurs montages NFS / allowlist)
+function is_repeated_template_instances(o_arr, o_cnt,   i, k, v, has_valid_path, all_list_scalars) {
+    if (sas_has_placeholders == 0) return 0
+    if (o_arr[1] !~ /^[[:space:]]*-[[:space:]]+/) return 0
+    if (!old_block_respects_sas_paths(o_arr, o_cnt)) return 0
+
+    has_valid_path = 0
+    all_list_scalars = 1
+    for (i = 1; i <= o_cnt; i++) {
+        k = bare_key(yaml_key(o_arr[i]))
+        v = yaml_val(o_arr[i])
+        if (k != "") all_list_scalars = 0
+        if (k == "path" && v ~ /^\// && is_valid_sas_jsonpath(v)) {
+            has_valid_path = 1
+        }
+    }
+
+    if (has_valid_path == 1 || (sas_has_jsonpath == 0 && all_list_scalars == 1)) {
+        return 1
+    }
+    return 0
+}
+
+# Resume proprement les longs blocs de valeurs dans le Tableau 2 (evite d'afficher 180 lignes de - op: add)
+function summarize_param_block(arr, cnt,   i, k, v, kept, shown, res, total_meaningful) {
+    if (cnt <= 6) {
+        return join_lines(arr, cnt)
+    }
+    shown = 0
+    total_meaningful = 0
+    res = ""
+    for (i = 1; i <= cnt; i++) {
+        if (is_map_header_only(arr[i])) continue
+        k = bare_key(yaml_key(arr[i]))
+        v = yaml_val(arr[i])
+        if (k == "op" || (k == "path" && v ~ /^\//)) continue
+        total_meaningful++
+        if (shown < 5) {
+            shown++
+            res = res (shown > 1 ? "<BR>" : "") clean_cell(arr[i])
+        }
+    }
+    if (shown == 0) {
+        for (i = 1; i <= 5 && i <= cnt; i++) {
+            res = res (i > 1 ? "<BR>" : "") clean_cell(arr[i])
+        }
+        res = res "<BR>... (" cnt " lignes au total)"
+    } else if (total_meaningful > shown) {
+        res = res "<BR>... (+" (total_meaningful - shown) " autres valeurs, " cnt " lignes)"
+    }
+    return res
+}
+
+function summarize_param_keys(arr, cnt,   i, k, seen, res, n) {
+    res = ""
+    n = 0
+    for (i = 1; i <= cnt; i++) {
+        if (is_map_header_only(arr[i])) continue
+        k = bare_key(yaml_key(arr[i]))
+        if (k == "" || k == "op") continue
+        if (!(k in seen)) {
+            seen[k] = 1
+            n++
+            if (n <= 3) {
+                res = res (n > 1 ? ", " : "") k
+            }
+        }
+    }
+    if (res == "") return "(bloc valeurs)"
+    if (n > 3) res = res "..."
+    return res
 }
 
 # Retourne : 2 = commentaire pur (ignorer), 1 = parametre/variable (Tableau 2), 0 = structurel (Tableau 1)
@@ -464,9 +810,22 @@ function classify_single_pair(o_line, n_line,   ok, nk, bk, oval, nval, o_norm, 
     gsub(/experimentation/, "default", o_norm)
     if (trim(o_norm) == trim(n_line)) return 1
 
+    # Cle elle-meme sous forme de placeholder SAS (ex: "{{ ANNOTATION-KEY }}: {{ ANNOTATION-VALUE }}")
+    if (n_line ~ /^[[:space:]]*(-[[:space:]]*)?[{][{].*[}][}][[:space:]]*:/) return 1
+
     ok = yaml_key(o_line)
     nk = yaml_key(n_line)
-    if (ok != nk) return 0
+    if (ok != nk) {
+        # Si le cote SAS est un pur placeholder et le cote Git ne touche pas a un chemin JSON6902 invalide
+        if (has_var_or_placeholder(n_line) && !is_map_header_only(n_line)) {
+            bk = bare_key(ok)
+            oval = yaml_val(o_line)
+            if (!(bk == "path" && oval ~ /^\// && !is_valid_sas_jsonpath(oval))) {
+                return 1
+            }
+        }
+        return 0
+    }
 
     bk = bare_key(ok)
     oval = yaml_val(o_line)
@@ -509,6 +868,50 @@ function join_lines(arr, cnt,   i, res, c) {
     return res
 }
 
+# --apply : écrit un enregistrement d'action applicatable dans APPLY_DIR.
+# op: R (remplacer bloc) | I (insérer après ostart) | D (supprimer bloc)
+# oarr/ocnt : lignes actuelles (Git) ; narr/ncnt : nouvelles lignes (SAS)
+function emit_apply(op, gfile, ostart, oarr, ocnt, narr, ncnt,   i, id, base, of, nf2) {
+    if (apply_dir == "") return
+    id = sprintf("%s%03d", id_prefix, ++aseq)
+    base = apply_dir "/" id
+    print op > (base ".op"); close(base ".op")
+    printf "%s\t%d\t%d\t%d\n", gfile, ostart, ocnt, ncnt > (base ".meta"); close(base ".meta")
+    of = base ".old"
+    for (i = 1; i <= ocnt; i++) print oarr[i] > of
+    if (ocnt > 0) close(of)
+    nf2 = base ".new"
+    for (i = 1; i <= ncnt; i++) print narr[i] > nf2
+    if (ncnt > 0) close(nf2)
+}
+
+function line_is_crit(s,   bk, v) {
+    if (file ~ /(^|\/)kustomization\.ya?ml$/) return 1
+    bk = bare_key(yaml_key(s))
+    v = yaml_val(s)
+    if (bk ~ /^(apiVersion|kind|group|version|op|fieldPath|image|newName|newTag)$/) return 1
+    if (bk == "path" && v ~ /^\//) return 1
+    return 0
+}
+
+function pair_severity(o_line, n_line,   ot, nt) {
+    if (line_is_crit(o_line) || line_is_crit(n_line)) return "CRIT"
+    ot = trim(o_line)
+    nt = trim(n_line)
+    if (ot == "---" || nt == "---" || ot == nt) return "INFO"
+    return "WARN"
+}
+
+function block_replace_severity(o_arr, o_cnt, n_arr, n_cnt,   i) {
+    for (i = 1; i <= o_cnt; i++) {
+        if (line_is_crit(o_arr[i])) return "CRIT"
+    }
+    for (i = 1; i <= n_cnt; i++) {
+        if (line_is_crit(n_arr[i])) return "CRIT"
+    }
+    return "WARN"
+}
+
 function flush_hunk(   i, r_arr, start_old, eff_old_cnt, eff_new_cnt, eff_old, eff_old_ln, eff_new, eff_op, ln, cls, pkey, oval, nval, loc, all_old_str, all_helm_ctrl, nk1, same_kind_list) {
     if (op == "") return
 
@@ -543,7 +946,23 @@ function flush_hunk(   i, r_arr, start_old, eff_old_cnt, eff_new_cnt, eff_old, e
     else eff_op = "c"
 
     # 2. Remplacement 1-pour-1 sur les lignes YAML utiles : analyse ligne par ligne
+    #    (sauf si un sous-bloc de même taille remplace un groupe 100% placeholder comme hostPath: -> persistentVolumeClaim:)
     if (eff_op == "c" && eff_old_cnt == eff_new_cnt) {
+        has_non_param_pair = 0
+        for (i = 1; i <= eff_old_cnt; i++) {
+            if (classify_single_pair(eff_old[i], eff_new[i]) == 0) {
+                has_non_param_pair = 1
+                break
+            }
+        }
+        if (eff_old_cnt > 1 && has_non_param_pair == 1 && is_new_block_parameterized(eff_old, eff_old_cnt, eff_new, eff_new_cnt)) {
+            loc = "L." eff_old_ln[1] "-" eff_old_ln[eff_old_cnt]
+            keep_hunks++
+            pkey = summarize_param_keys(eff_new, eff_new_cnt)
+            print file "\t" loc "\t" pkey "\t" summarize_param_block(eff_old, eff_old_cnt) "\t" summarize_param_block(eff_new, eff_new_cnt) >> keep_out
+            op = ""; old_count = 0; new_count = 0
+            return
+        }
         for (i = 1; i <= eff_old_cnt; i++) {
             ln = "L." eff_old_ln[i]
             cls = classify_single_pair(eff_old[i], eff_new[i])
@@ -562,43 +981,43 @@ function flush_hunk(   i, r_arr, start_old, eff_old_cnt, eff_new_cnt, eff_old, e
                 print file "\t" ln "\t" pkey "\t" oval "\t" nval >> keep_out
             } else {
                 action_hunks++
-                print file "\t" ln "\tREMPLACER\t" clean_cell(eff_old[i]) "\t" clean_cell(eff_new[i]) >> action_out
+                sev = pair_severity(eff_old[i], eff_new[i])
+                print file "\t" ln "\tREMPLACER\t" clean_cell(eff_old[i]) "\t" clean_cell(eff_new[i]) "\t" sev >> action_out
+                if (apply_dir != "") {
+                    split("", AO); split("", AN)
+                    AO[1] = eff_old[i]; AN[1] = eff_new[i]
+                    emit_apply("R", gfile_abs, eff_old_ln[i], AO, 1, AN, 1)
+                }
             }
         }
         op = ""; old_count = 0; new_count = 0
         return
     }
 
-    # 3. Remplacement multiligne asymetrique
+    # 3. Remplacement multiligne asymetrique (ex: nfs {{ HOST }} -> PVC, ou blocs de montages repetes)
     if (eff_op == "c") {
         loc = (eff_old_cnt == 1) ? ("L." eff_old_ln[1]) : ("L." eff_old_ln[1] "-" eff_old_ln[eff_old_cnt])
-        all_old_str = join_lines(eff_old, eff_old_cnt)
-        nk1 = yaml_key(eff_new[1])
-        same_kind_list = 1
-        for (i = 1; i <= eff_old_cnt; i++) {
-            if (yaml_key(eff_old[i]) != nk1 && !is_helm_control_only(eff_old[i])) {
-                same_kind_list = 0
-                break
-            }
-        }
-        if (eff_new_cnt == 1 && has_var_or_placeholder(eff_new[1]) && (all_old_str ~ /[{][{]/ || same_kind_list == 1)) {
+        if (is_new_block_parameterized(eff_old, eff_old_cnt, eff_new, eff_new_cnt)) {
             keep_hunks++
-            pkey = bare_key(nk1)
-            if (pkey == "") {
-                pkey = (eff_new[1] ~ /^[[:space:]]*-[[:space:]]+/) ? "(liste valeurs)" : "(bloc Helm/valeur)"
-            }
-            nval = (nk1 != "") ? yaml_val(eff_new[1]) : clean_cell(eff_new[1])
-            print file "\t" loc "\t" pkey "\t" all_old_str "\t" nval >> keep_out
+            pkey = summarize_param_keys(eff_new, eff_new_cnt)
+            print file "\t" loc "\t" pkey "\t" summarize_param_block(eff_old, eff_old_cnt) "\t" summarize_param_block(eff_new, eff_new_cnt) >> keep_out
         } else {
             action_hunks++
-            print file "\t" loc "\tREMPLACER\t" all_old_str "\t" join_lines(eff_new, eff_new_cnt) >> action_out
+            sev = block_replace_severity(eff_old, eff_old_cnt, eff_new, eff_new_cnt)
+            print file "\t" loc "\tREMPLACER\t" join_lines(eff_old, eff_old_cnt) "\t" join_lines(eff_new, eff_new_cnt) "\t" sev >> action_out
+            if (apply_dir != "") {
+                emit_apply("R", gfile_abs, start_old, old_lines, old_count, new_lines, new_count)
+            }
         }
     }
     # 4. Lignes YAML ajoutees dans le nouveau template SAS (ou commentees cote Git)
     else if (eff_op == "a") {
         action_hunks++
         loc = (op == "a") ? ("Apres L." after_line(old_range)) : short_range(old_range)
-        print file "\t" loc "\tAJOUTER\t(absent/commente Git)\t" join_lines(eff_new, eff_new_cnt) >> action_out
+        print file "\t" loc "\tAJOUTER\t(absent/commente Git)\t" join_lines(eff_new, eff_new_cnt) "\tCRIT" >> action_out
+        if (apply_dir != "") {
+            emit_apply("I", gfile_abs, start_old, old_lines, 0, new_lines, new_count)
+        }
     }
     # 5. Lignes YAML presentes dans Git mais absentes du template SAS
     else if (eff_op == "d") {
@@ -610,9 +1029,16 @@ function flush_hunk(   i, r_arr, start_old, eff_old_cnt, eff_new_cnt, eff_old, e
         if (all_helm_ctrl == 1) {
             keep_hunks++
             print file "\t" loc "\t(directive Helm)\t" join_lines(eff_old, eff_old_cnt) "\t(absent - propre a Helm)" >> keep_out
+        } else if (is_repeated_template_instances(eff_old, eff_old_cnt)) {
+            keep_hunks++
+            print file "\t" loc "\t(instances repetees)\t" summarize_param_block(eff_old, eff_old_cnt) "\t(repetition du template SAS)" >> keep_out
         } else {
             action_hunks++
-            print file "\t" loc "\tSUPPRIMER?\t" join_lines(eff_old, eff_old_cnt) "\t(absent du template SAS)" >> action_out
+            sev = (file ~ /(^|\/)kustomization\.ya?ml$/) ? "WARN" : "INFO"
+            print file "\t" loc "\tSUPPRIMER?\t" join_lines(eff_old, eff_old_cnt) "\t(absent du template SAS)\t" sev >> action_out
+            if (apply_dir != "") {
+                emit_apply("D", gfile_abs, start_old, old_lines, old_count, new_lines, 0)
+            }
         }
     }
 
@@ -625,9 +1051,33 @@ BEGIN {
     op = ""
     old_count = 0
     new_count = 0
+    aseq = 0
     action_hunks = 0
     keep_hunks = 0
     comment_hunks = 0
+    sas_has_placeholders = 0
+    sas_has_jsonpath = 0
+    sas_pref_cnt = 0
+
+    if (new_filepath != "") {
+        while ((getline sline < new_filepath) > 0) {
+            if (is_comment_or_blank(sline)) continue
+            if (has_var_or_placeholder(sline)) {
+                sas_has_placeholders = 1
+            }
+            sk = bare_key(yaml_key(sline))
+            sv = yaml_val(sline)
+            if (sk == "path" && sv ~ /^\//) {
+                sas_has_jsonpath = 1
+                if (index(sv, "{{") > 0) {
+                    sas_path_prefixes[++sas_pref_cnt] = substr(sv, 1, index(sv, "{{") - 1)
+                } else {
+                    sas_paths[sv] = 1
+                }
+            }
+        }
+        close(new_filepath)
+    }
 }
 
 /^[0-9]+(,[0-9]+)?[acd][0-9]+(,[0-9]+)?$/ {
@@ -705,18 +1155,30 @@ function wrap_cell(col_idx, text,   maxw, nseg, segs, s_idx, rem, cut, ch, pos) 
     }
 }
 
-function print_row_from_cells(   max_h, c, r, line_out, val, pad_len, pad) {
+function badge_color(sev) {
+    if (sev == "CRIT") return BG_RED
+    if (sev == "WARN") return BG_ORANGE
+    if (sev == "INFO") return BG_YELLOW
+    return ""
+}
+
+function print_row_from_cells(sev,   max_h, c, r, line_out, val, pad_len, pad, bcol) {
     max_h = 1
     for (c = 1; c <= ncols; c++) {
         if (cell_h[c] > max_h) max_h = cell_h[c]
     }
+    bcol = (use_color == "1") ? badge_color(sev) : ""
     for (r = 1; r <= max_h; r++) {
         line_out = "|"
         for (c = 1; c <= ncols; c++) {
             val = (r <= cell_h[c]) ? cell_lines[c, r] : ""
             pad_len = W[c] - length(val)
             pad = (pad_len > 0) ? sprintf("%*s", pad_len, "") : ""
-            line_out = line_out " " val pad " |"
+            if (c == 3 && val != "" && bcol != "") {
+                line_out = line_out bcol " " val pad " " RST "|"
+            } else {
+                line_out = line_out " " val pad " |"
+            }
         }
         print line_out
     }
@@ -724,13 +1186,19 @@ function print_row_from_cells(   max_h, c, r, line_out, val, pad_len, pad) {
 
 BEGIN {
     FS = "\t"
+    ESC = sprintf("%c", 27)
+    BG_RED = ESC "[1;97;48;5;160m"
+    BG_ORANGE = ESC "[1;30;48;5;208m"
+    BG_YELLOW = ESC "[1;30;48;5;226m"
+    RST = ESC "[0m"
+
     ncols = split(widths, W, ",")
     split(headers, H, "|")
     draw_sep()
     for (c = 1; c <= ncols; c++) {
         wrap_cell(c, H[c])
     }
-    print_row_from_cells()
+    print_row_from_cells("")
     draw_sep()
 }
 
@@ -738,7 +1206,7 @@ NF >= 1 {
     for (c = 1; c <= ncols; c++) {
         wrap_cell(c, (c <= NF ? $c : ""))
     }
-    print_row_from_cells()
+    print_row_from_cells(NF >= 6 ? $6 : "")
     draw_sep()
 }
 EOF
@@ -1032,7 +1500,7 @@ if [ -s "$TMP_DIR/missing_in_git.txt" ]; then
     while IFS='|' read -r kf ln cp; do
         echo -e "    ${C_RED}- Fichier $kf, ligne $ln : « $cp » est introuvable !${C_RESET}"
         clean_cp="$(printf '%s' "$cp" | tr '\t' ' ')"
-        printf '%s\tL.%s\tCORRIGER\t%s\t(fichier introuvable dans Git)\n' "$kf" "$ln" "$clean_cp" >> "$TABLE1_STRUCTURAL_TSV"
+        printf '%s\tL.%s\tCORRIGER\t%s\t(fichier introuvable dans Git)\tCRIT\n' "$kf" "$ln" "$clean_cp" >> "$TABLE1_STRUCTURAL_TSV"
     done < "$TMP_DIR/missing_in_git.txt"
 fi
 
@@ -1062,10 +1530,13 @@ if [ -n "$NEW_SAS_BASES_ROOT" ] && [ -s "$TMP_DIR/used_sas_bases.txt" ]; then
             clean_raw="$(printf '%s' "$raw_cand" | tr '\t' ' ')"
             if [ -n "$suggestion" ]; then
                 echo -e "    ${C_RED}[DÉPLACÉ]${C_RESET} Fichier ${C_BOLD}$kf${C_RESET}, ligne ${C_BOLD}$ln${C_RESET} : « $raw_cand » -> ${C_GREEN}$suggestion${C_RESET}"
-                printf '%s\tL.%s\tREMPLACER\t%s\t%s\n' "$kf" "$ln" "$clean_raw" "$suggestion" >> "$TABLE1_STRUCTURAL_TSV"
+                printf '%s\tL.%s\tREMPLACER\t%s\t%s\tCRIT\n' "$kf" "$ln" "$clean_raw" "$suggestion" >> "$TABLE1_STRUCTURAL_TSV"
+                if [ "$APPLY_MODE" = true ]; then
+                    bash_emit_apply "S" "$DEPLOY_DIR/$kf" "$ln" 1 1 "$clean_raw" "$suggestion"
+                fi
             else
                 echo -e "    ${C_RED}[SUPPRIMÉ]${C_RESET} Fichier ${C_BOLD}$kf${C_RESET}, ligne ${C_BOLD}$ln${C_RESET} : « $raw_cand » n'existe plus dans sas-bases !"
-                printf '%s\tL.%s\tSUPPRIMER\t%s\t(supprime du nouveau sas-bases)\n' "$kf" "$ln" "$clean_raw" >> "$TABLE1_STRUCTURAL_TSV"
+                printf '%s\tL.%s\tSUPPRIMER\t%s\t(supprime du nouveau sas-bases)\tCRIT\n' "$kf" "$ln" "$clean_raw" >> "$TABLE1_STRUCTURAL_TSV"
             fi
         fi
     done < "$TMP_DIR/used_sas_bases.txt"
@@ -1163,6 +1634,13 @@ COUNT_PARAMS_ONLY=0
 COUNT_STRUCTURAL=0
 COUNT_NO_MATCH=0
 
+# Si --apply, on demande à l'AWK d'émettre des actions applicatables ; sinon vide.
+if [ "$APPLY_MODE" = true ]; then
+    APPLY_DIR_ARG="$APPLY_DIR"
+else
+    APPLY_DIR_ARG=""
+fi
+
 while IFS= read -r rel_path; do
     [ -z "$rel_path" ] && continue
     git_file="$DEPLOY_DIR/$rel_path"
@@ -1192,10 +1670,15 @@ while IFS= read -r rel_path; do
     : > "$f_actions"
     : > "$f_keep"
 
+    FILE_SEQ=$((FILE_SEQ + 1))
     awk -v file="$rel_path" \
+        -v new_filepath="$new_file" \
         -v action_out="$f_actions" \
         -v keep_out="$f_keep" \
         -v stats_out="$f_stats" \
+        -v apply_dir="$APPLY_DIR_ARG" \
+        -v id_prefix="F${FILE_SEQ}" \
+        -v gfile_abs="$git_file" \
         -f "$TMP_DIR/recap_siteconfig.awk" "$ndiff_tmp"
 
     IFS='|' read -r action_hunks keep_hunks comment_hunks < "$f_stats"
@@ -1243,12 +1726,25 @@ PARAM_ROW_COUNT=$(wc -l < "$TABLE2_PARAMS_TSV" | tr -d ' ')
 # --- TABLEAU 1 : Modifications structurantes à apporter ---
 echo ""
 echo -e "${C_BOLD}${C_YELLOW}TABLEAU 1 : RÉCAPITULATIF DES MODIFICATIONS STRUCTURANTES À APPORTER (${STRUCT_ROW_COUNT})${C_RESET}"
+echo -e "  Importance : ${C_BG_RED} ROUGE = Critique ${C_RESET} (kustomization / schéma K8s / ajout SAS)   ${C_BG_ORANGE} ORANGE = Moyen ${C_RESET} (sélecteur / valeur à adapter)   ${C_BG_YELLOW} JAUNE = Mineur ${C_RESET} (ajout local à vérifier)"
 echo -e "\nTABLEAU 1 : RECAPITULATIF DES MODIFICATIONS STRUCTURANTES A APPORTER ($STRUCT_ROW_COUNT)" >> "$REPORT_FILE"
 
 if [ -s "$TABLE1_STRUCTURAL_TSV" ]; then
-    awk -v widths="38,11,10,35,35" \
-        -v headers="Fichier (Git)|Ligne(s)|Action|Actuel (Git)|Attendu (Nouvel Asset SAS)" \
-        -f "$TMP_DIR/render_table.awk" "$TABLE1_STRUCTURAL_TSV" | tee -a "$REPORT_FILE"
+    if [ "$USE_COLOR_TTY" = "1" ]; then
+        awk -v widths="38,11,10,35,35" \
+            -v use_color="1" \
+            -v headers="Fichier (Git)|Ligne(s)|Action|Actuel (Git)|Attendu (Nouvel Asset SAS)" \
+            -f "$TMP_DIR/render_table.awk" "$TABLE1_STRUCTURAL_TSV"
+        awk -v widths="38,11,10,35,35" \
+            -v use_color="0" \
+            -v headers="Fichier (Git)|Ligne(s)|Action|Actuel (Git)|Attendu (Nouvel Asset SAS)" \
+            -f "$TMP_DIR/render_table.awk" "$TABLE1_STRUCTURAL_TSV" >> "$REPORT_FILE"
+    else
+        awk -v widths="38,11,10,35,35" \
+            -v use_color="0" \
+            -v headers="Fichier (Git)|Ligne(s)|Action|Actuel (Git)|Attendu (Nouvel Asset SAS)" \
+            -f "$TMP_DIR/render_table.awk" "$TABLE1_STRUCTURAL_TSV" | tee -a "$REPORT_FILE"
+    fi
 else
     echo -e "  ${C_GREEN}Aucune modification structurante à apporter sur vos fichiers actifs !${C_RESET}"
     echo "  Aucune modification structurante a apporter sur vos fichiers actifs." >> "$REPORT_FILE"
@@ -1277,3 +1773,73 @@ echo -e "  - Fichiers avec modifications structurantes   : ${C_YELLOW}${COUNT_ST
 echo -e "  - Fichiers 100% custom Git (sans réf. SAS)    : ${C_CYAN}${COUNT_NO_MATCH}${C_RESET}"
 echo -e "  - Rapport complet (tableaux + diffs unifiés)  : ${C_CYAN}${REPORT_FILE}${C_RESET}"
 echo ""
+
+# ------------------------------------------------------------------------------
+# 5. APPLICATION INTERACTIVE DES MODIFICATIONS STRUCTURANTES (--apply)
+#    Après les deux tableaux, propose pour chaque modification structurante de
+#    l'appliquer ou non dans le repo Git (prévisualisation + vérification + backup).
+# ------------------------------------------------------------------------------
+if [ "$APPLY_MODE" = true ]; then
+    section "5. APPLICATION DES MODIFICATIONS DANS LE REPO GIT (--apply)"
+
+    APPLY_ALL=false
+    APPLY_ABORT_ALL=false
+    APPLY_TOTAL=0
+    for m in "$APPLY_DIR"/*.meta; do
+        [ -e "$m" ] || continue
+        APPLY_TOTAL=$((APPLY_TOTAL + 1))
+    done
+
+    if [ "$APPLY_TOTAL" -eq 0 ]; then
+        echo -e "  ${C_GREEN}Aucune modification structurante applicatable détectée — rien à faire.${C_RESET}"
+    else
+        echo ""
+        echo -e "  ${C_BOLD}Mode MODIFICATION actif.${C_RESET} ${C_BOLD}${APPLY_TOTAL}${C_RESET} modification(s) structurante(s) applicatable(s)."
+        echo -e "  Chaque action est ${C_BOLD}prévisualisée${C_RESET}, ${C_BOLD}vérifiée${C_RESET} et le fichier ${C_BOLD}sauvegardé${C_RESET} avant écriture."
+        echo -e "  Sauvegardes regroupées dans : ${C_CYAN}$APPLY_BACKUP_DIR${C_RESET}"
+        echo -e "  (Les différences de PARAMÈTRES du Tableau 2 ne sont PAS appliquées automatiquement.)"
+
+        # Recense les actions : id <TAB> gfile <TAB> ostart
+        : > "$TMP_DIR/apply_list.tsv"
+        for m in "$APPLY_DIR"/*.meta; do
+            [ -e "$m" ] || continue
+            aid="$(basename "$m" .meta)"
+            gf="$(cut -f1 "$m")"
+            ost="$(cut -f2 "$m")"
+            printf '%s\t%s\t%s\n' "$aid" "$gf" "$ost" >> "$TMP_DIR/apply_list.tsv"
+        done
+
+        # Fichier par fichier (ordre d'analyse), et dans chaque fichier du bas vers le haut
+        cut -f2 "$TMP_DIR/apply_list.tsv" | sort -u > "$TMP_DIR/apply_files.txt"
+        while IFS= read -r gf <&4; do
+            [ -z "$gf" ] && continue
+            awk -F'\t' -v g="$gf" '$2 == g { print $1 "\t" $3 }' "$TMP_DIR/apply_list.tsv" \
+                | sort -t"$(printf '\t')" -k2,2nr > "$TMP_DIR/apply_one_file.tsv"
+            while IFS=$'\t' read -r aid ost <&3; do
+                [ -z "$aid" ] && continue
+                prompt_apply "$aid"
+                if [ "$APPLY_ABORT_ALL" = true ]; then
+                    break
+                fi
+            done 3< "$TMP_DIR/apply_one_file.tsv"
+            if [ "$APPLY_ABORT_ALL" = true ]; then
+                break
+            fi
+        done 4< "$TMP_DIR/apply_files.txt"
+
+        if [ "$APPLY_ABORT_ALL" = true ]; then
+            echo -e "\n  ${C_YELLOW}Arrêt demandé — les actions restantes n'ont pas été traitées.${C_RESET}"
+        fi
+    fi
+
+    echo ""
+    echo -e "${C_BOLD}Bilan de l'application :${C_RESET}"
+    echo -e "  - Appliquées              : ${C_GREEN}${APPLY_OK_COUNT}${C_RESET}"
+    echo -e "  - Sautées (vérif. échouée): ${C_YELLOW}${APPLY_SKIP_COUNT}${C_RESET} (à faire manuellement)"
+    echo -e "  - Refusées                : ${C_RED}${APPLY_REJECT_COUNT}${C_RESET}"
+    if [ -d "$APPLY_BACKUP_DIR" ] && [ -n "$(ls -A "$APPLY_BACKUP_DIR" 2>/dev/null)" ]; then
+        echo -e "  - Sauvegardes (.bak-apply): ${C_CYAN}$APPLY_BACKUP_DIR${C_RESET}"
+    fi
+    echo -e "  ${C_BOLD}Conseil :${C_RESET} vérifiez avec git diff, puis relancez ${C_CYAN}./run.sh${C_RESET} (kustomize) si besoin."
+    echo ""
+fi
